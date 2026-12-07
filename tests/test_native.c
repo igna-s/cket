@@ -791,6 +791,182 @@ static void output_cases(void) {
            compile("quant uint32_t x=1; measure(x);", "--run", 0));
 }
 
+static int metric_u64(const cj_doc *d, const char *section, const char *key, uint64_t *out) {
+    int obj = cj_get(d, 0, section);
+    return obj >= 0 && cj_u64(d, cj_get(d, obj, key), out);
+}
+
+static int metrics_from_ir(const char *ir, cj_doc *d, char **buf_out) {
+    *buf_out = NULL;
+    qc_context *c = qc_create(0, 7);
+    FILE *f = tmpfile();
+    int ok = c && f && qc_document(c, ir, 0, 0) && qc_metrics_json(c, f, 1.25);
+    if (ok) {
+        long sz = ftell(f);
+        if (sz > 0 && fseek(f, 0, SEEK_SET) == 0) {
+            *buf_out = malloc((size_t)sz + 1u);
+            if (*buf_out && fread(*buf_out, 1, (size_t)sz, f) == (size_t)sz) {
+                (*buf_out)[sz] = 0;
+                ok = cj_parse(d, *buf_out);
+            } else {
+                ok = 0;
+            }
+        } else {
+            ok = 0;
+        }
+    }
+    if (f)
+        fclose(f);
+    qc_destroy(c);
+    if (!ok) {
+        free(*buf_out);
+        *buf_out = NULL;
+    }
+    return ok;
+}
+
+static void metrics_cases(void) {
+    const char *bell_ir =
+        "{\"format\":\"cket.qir\",\"version\":1,\"instructions\":["
+        "{\"op\":\"qalloc\",\"id\":0,\"width\":1},"
+        "{\"op\":\"qprepare\",\"id\":0,\"lower\":0,\"upper\":1},"
+        "{\"op\":\"qalloc\",\"id\":1,\"width\":1},"
+        "{\"op\":\"qcompute\",\"id\":1,\"expr\":{\"op\":\"reg\",\"id\":0,\"bits\":1,\"signed\":false}}"
+        "]}";
+    const char *toffoli_ir =
+        "{\"format\":\"cket.qir\",\"version\":1,\"instructions\":["
+        "{\"op\":\"qalloc\",\"id\":0,\"width\":1},"
+        "{\"op\":\"qprepare\",\"id\":0,\"lower\":0,\"upper\":1},"
+        "{\"op\":\"qalloc\",\"id\":1,\"width\":1},"
+        "{\"op\":\"qprepare\",\"id\":1,\"lower\":0,\"upper\":1},"
+        "{\"op\":\"qalloc\",\"id\":2,\"width\":1},"
+        "{\"op\":\"qcompute\",\"id\":2,\"controls\":[{\"id\":1,\"value\":1}],\"expr\":{\"op\":\"reg\",\"id\":0,\"bits\":1,\"signed\":false}}"
+        "]}";
+    const char *mcx3_ir =
+        "{\"format\":\"cket.qir\",\"version\":1,\"instructions\":["
+        "{\"op\":\"qalloc\",\"id\":0,\"width\":1},"
+        "{\"op\":\"qprepare\",\"id\":0,\"lower\":0,\"upper\":1},"
+        "{\"op\":\"qalloc\",\"id\":1,\"width\":1},"
+        "{\"op\":\"qprepare\",\"id\":1,\"lower\":0,\"upper\":1},"
+        "{\"op\":\"qalloc\",\"id\":2,\"width\":1},"
+        "{\"op\":\"qprepare\",\"id\":2,\"lower\":0,\"upper\":1},"
+        "{\"op\":\"qalloc\",\"id\":3,\"width\":1},"
+        "{\"op\":\"qcompute\",\"id\":3,\"controls\":[{\"id\":1,\"value\":1},{\"id\":2,\"value\":1}],\"expr\":{\"op\":\"reg\",\"id\":0,\"bits\":1,\"signed\":false}}"
+        "]}";
+    const char *open_cx_ir =
+        "{\"format\":\"cket.qir\",\"version\":1,\"instructions\":["
+        "{\"op\":\"qalloc\",\"id\":0,\"width\":1},"
+        "{\"op\":\"qprepare\",\"id\":0,\"lower\":0,\"upper\":1},"
+        "{\"op\":\"qalloc\",\"id\":1,\"width\":1},"
+        "{\"op\":\"qcompute\",\"id\":1,\"controls\":[{\"id\":0,\"value\":0}],\"expr\":{\"op\":\"const\",\"value\":1,\"bits\":1,\"signed\":false}}"
+        "]}";
+    const char *phase_ir = "{\"format\":\"cket.qir\",\"version\":1,\"instructions\":["
+                           "{\"op\":\"qalloc\",\"id\":0,\"width\":1},"
+                           "{\"op\":\"qprepare\",\"id\":0,\"lower\":0,\"upper\":1},"
+                           "{\"op\":\"qphase\",\"controls\":[{\"id\":0,\"value\":1}],\"angle\":0.5}"
+                           "]}";
+    const char *cphase_ir =
+        "{\"format\":\"cket.qir\",\"version\":1,\"instructions\":["
+        "{\"op\":\"qalloc\",\"id\":0,\"width\":1},"
+        "{\"op\":\"qprepare\",\"id\":0,\"lower\":0,\"upper\":1},"
+        "{\"op\":\"qalloc\",\"id\":1,\"width\":1},"
+        "{\"op\":\"qprepare\",\"id\":1,\"lower\":0,\"upper\":1},"
+        "{\"op\":\"qphase\",\"controls\":[{\"id\":0,\"value\":1},{\"id\":1,\"value\":1}],\"angle\":0.5}"
+        "]}";
+    cj_doc d;
+    char *buf = NULL;
+    uint64_t a = 0, b = 0, c = 0, e = 0, f = 0;
+    int ok = metrics_from_ir(bell_ir, &d, &buf);
+    if (ok) {
+        ok &= cj_equal(&d, cj_get(&d, 0, "format"), "cket.metrics.v1") &&
+              metric_u64(&d, "decomposed", "cnot", &a) &&
+              metric_u64(&d, "decomposed", "toffoli_basis_toffolis", &b) &&
+              metric_u64(&d, "decomposed", "t_count", &c) &&
+              metric_u64(&d, "decomposed", "h", &e) && a == 1 && b == 0 && c == 0 && e == 1;
+        cj_free(&d);
+    }
+    free(buf);
+    report("decomposed metrics for Bell circuit", ok);
+
+    ok = metrics_from_ir(toffoli_ir, &d, &buf);
+    if (ok) {
+        ok &= metric_u64(&d, "decomposed", "toffoli_basis_toffolis", &a) &&
+              metric_u64(&d, "decomposed", "cnot", &b) &&
+              metric_u64(&d, "decomposed", "t_count", &c) &&
+              metric_u64(&d, "decomposed", "h", &e) && metric_u64(&d, "decomposed", "s", &f) &&
+              a == 1 && b == 6 && c == 7 && e == 4 && f == 1;
+        cj_free(&d);
+    }
+    free(buf);
+    report("decomposed metrics for Toffoli gate", ok);
+
+    ok = metrics_from_ir(mcx3_ir, &d, &buf);
+    if (ok) {
+        ok &= metric_u64(&d, "decomposed", "toffoli_basis_toffolis", &a) &&
+              metric_u64(&d, "decomposed", "cnot", &b) &&
+              metric_u64(&d, "decomposed", "t_count", &c) &&
+              metric_u64(&d, "logical_gates", "max_mcx_controls", &e) &&
+              metric_u64(&d, "qubits", "mcx_clean_ancillas_needed", &f) && a == 3 && b == 18 &&
+              c == 21 && e == 3 && f == 1;
+        cj_free(&d);
+    }
+    free(buf);
+    report("decomposed metrics for 3-control MCX gate", ok);
+
+    ok = metrics_from_ir(open_cx_ir, &d, &buf);
+    if (ok) {
+        ok &= metric_u64(&d, "logical_gates", "open_controls", &a) &&
+              metric_u64(&d, "decomposed", "x", &b) && metric_u64(&d, "decomposed", "cnot", &c) &&
+              a == 1 && b == 2 && c == 1;
+        cj_free(&d);
+    }
+    free(buf);
+    report("decomposed metrics for open-control CX", ok);
+
+    ok = metrics_from_ir(phase_ir, &d, &buf);
+    if (ok) {
+        ok &= metric_u64(&d, "decomposed", "rz_rotations", &a) &&
+              metric_u64(&d, "decomposed", "cnot", &b) && a == 1 && b == 0;
+        cj_free(&d);
+    }
+    free(buf);
+    report("decomposed metrics for single-qubit phase", ok);
+
+    ok = metrics_from_ir(cphase_ir, &d, &buf);
+    if (ok) {
+        ok &= metric_u64(&d, "decomposed", "cnot", &a) &&
+              metric_u64(&d, "decomposed", "rz_rotations", &b) && a == 2 && b == 3;
+        cj_free(&d);
+    }
+    free(buf);
+    report("decomposed metrics for controlled phase", ok);
+
+    ok = compile(
+        "quant bool c=superposition(0,1); quant bool y=0; if(c) y^=1; measure(y); measure(c);",
+        "--emit-ir",
+        1);
+    if (ok) {
+        char backend[PATH_MAX + 32], metrics_out[PATH_MAX + 32];
+        validation process = {0};
+        validation_path(backend, sizeof backend, "%s/build/cket_backend", root);
+        validation_path(metrics_out, sizeof metrics_out, "%s/metrics.json", temp);
+        validation_path(process.root, sizeof process.root, "%s", root);
+        validation_path(process.log, sizeof process.log, "%s", error_path);
+        char *cmd[] = {backend, "--metrics", artifact, NULL};
+        int rc = validation_run(&process, cmd, metrics_out, 30);
+        char *mtext = rc == 0 ? qc_read_file(metrics_out) : NULL;
+        ok = rc == 0 && mtext && cj_parse(&d, mtext);
+        if (ok) {
+            ok &= cj_equal(&d, cj_get(&d, 0, "format"), "cket.metrics.v1") &&
+                  metric_u64(&d, "decomposed", "cnot", &a) && a >= 1;
+            cj_free(&d);
+        }
+        free(mtext);
+        unlink(metrics_out);
+    }
+    report("cket_backend --metrics CLI output", ok);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) {
         if (!realpath(argv[1], root))
@@ -818,6 +994,7 @@ int main(int argc, char **argv) {
     property_cases();
     library_cases();
     output_cases();
+    metrics_cases();
     unlink(source_path);
     unlink(output_path);
     unlink(error_path);

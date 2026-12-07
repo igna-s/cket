@@ -2720,6 +2720,23 @@ bool static_constant_byte(tree elem, uint8_t &out) {
     return true;
 }
 
+static bool
+static_byte_cannot_be_delim_or_nul(tree expr, const std::string &delim, unsigned depth = 0) {
+    if (!expr || depth > 16)
+        return false;
+    expr = strip(expr);
+    if (TREE_CODE(expr) == INTEGER_CST && (tree_fits_uhwi_p(expr) || tree_fits_shwi_p(expr))) {
+        unsigned char ch = static_cast<unsigned char>(TREE_INT_CST_LOW(expr));
+        return ch != 0 && delim.find((char)ch) == std::string::npos;
+    }
+    if (TREE_CODE(expr) == COND_EXPR)
+        return static_byte_cannot_be_delim_or_nul(TREE_OPERAND(expr, 1), delim, depth + 1) &&
+               static_byte_cannot_be_delim_or_nul(TREE_OPERAND(expr, 2), delim, depth + 1);
+    if (TREE_CODE(expr) == VAR_DECL && !quantum_mutated_storage.count(expr) && DECL_INITIAL(expr))
+        return static_byte_cannot_be_delim_or_nul(DECL_INITIAL(expr), delim, depth + 1);
+    return false;
+}
+
 bool expand_pointer_borrow(tree decl, tree &prefix) {
     tree type = TREE_TYPE(decl), initial = strip(DECL_INITIAL(decl));
     if (TREE_CODE(type) != POINTER_TYPE || !initial)
@@ -2761,8 +2778,59 @@ bool expand_pointer_borrow(tree decl, tree &prefix) {
                 return true;
             }
             tree etype = TYPE_MAIN_VARIANT(base_ref.element_type);
+            tree cmp_arg = strip(CALL_EXPR_ARG(initial, 4));
+            if (TREE_CODE(cmp_arg) == ADDR_EXPR)
+                cmp_arg = strip(TREE_OPERAND(cmp_arg, 0));
+            if (classify_scalar_comparator(cmp_arg, etype) == QsortComparatorKind::Unsupported) {
+                error_at(
+                    at(decl),
+                    "|c>: quantum bsearch requires a direct ascending or descending comparator matching element type");
+                prefix = build_empty_stmt(at(decl));
+                return true;
+            }
             tree key_elem = key_ref.elements[(size_t)key_ref.offset];
+            unsigned elem_bits = TYPE_PRECISION(etype);
+            auto mask_val = [elem_bits](uint64_t v) -> uint64_t {
+                return elem_bits >= 64 ? v : (v & ((uint64_t{1} << elem_bits) - 1));
+            };
+            std::set<uint64_t> key_vals;
+            bool key_known = extract_static_value_set(key_elem, key_vals);
+            std::vector<tree> slice_keys(base_ref.elements.begin() + (size_t)base_ref.offset,
+                                         base_ref.elements.begin() + (size_t)base_ref.offset + n);
+            bool always_found = false;
+            bool always_missing = key_known && !key_vals.empty();
+            if (key_known && key_vals.size() == 1) {
+                uint64_t kv = mask_val(*key_vals.begin());
+                auto def_it = quantum_definite_multiset_members.find(slice_keys);
+                if (def_it != quantum_definite_multiset_members.end()) {
+                    for (uint64_t dv : def_it->second)
+                        if (mask_val(dv) == kv)
+                            always_found = true;
+                }
+            }
+            for (uint64_t i = 0; i < n; ++i) {
+                std::set<uint64_t> elem_vals;
+                if (!extract_static_value_set(slice_keys[i], elem_vals) || elem_vals.empty()) {
+                    always_missing = false;
+                    continue;
+                }
+                if (key_known && key_vals.size() == 1 && elem_vals.size() == 1 &&
+                    mask_val(*elem_vals.begin()) == mask_val(*key_vals.begin()))
+                    always_found = true;
+                if (always_missing) {
+                    for (uint64_t kv : key_vals)
+                        for (uint64_t ev : elem_vals)
+                            if (mask_val(kv) == mask_val(ev))
+                                always_missing = false;
+                }
+            }
+            if (always_missing) {
+                DECL_INITIAL(decl) = build_zero_cst(type);
+                prefix = build1_loc(at(decl), DECL_EXPR, void_type_node, decl);
+                return true;
+            }
             tree expr = build_zero_cst(etype);
+            tree found_expr = boolean_false_node;
             for (uint64_t i = n; i > 0; --i) {
                 tree arr_elem = base_ref.elements[(size_t)base_ref.offset + (i - 1)];
                 tree eq = fold_build2_loc(at(decl),
@@ -2772,6 +2840,8 @@ bool expand_pointer_borrow(tree decl, tree &prefix) {
                                           fold_convert(etype, key_elem));
                 expr = fold_build3_loc(
                     at(decl), COND_EXPR, etype, eq, fold_convert(etype, arr_elem), expr);
+                found_expr =
+                    fold_build2_loc(at(decl), TRUTH_ORIF_EXPR, boolean_type_node, eq, found_expr);
             }
             std::string hname = "__cket_bsearch_hit_" + std::to_string(auto_clean_zeros.size());
             tree hit_val = build_decl(at(decl),
@@ -2786,8 +2856,33 @@ bool expand_pointer_borrow(tree decl, tree &prefix) {
             auto_clean_zeros.insert(hit_val);
             DECL_CHAIN(hit_val) = cpu_patch_locals;
             cpu_patch_locals = hit_val;
-            prefix =
-                expand_quantum_program(build1_loc(at(decl), DECL_EXPR, void_type_node, hit_val));
+            tree seq = alloc_stmt_list();
+            append(
+                &seq,
+                expand_quantum_program(build1_loc(at(decl), DECL_EXPR, void_type_node, hit_val)));
+            if (!always_found) {
+                std::string fname_b =
+                    "__cket_bsearch_found_" + std::to_string(auto_clean_zeros.size());
+                tree found_var =
+                    build_decl(at(decl),
+                               VAR_DECL,
+                               get_identifier(fname_b.c_str()),
+                               build_qualified_type(boolean_type_node, TYPE_QUAL_VOLATILE));
+                DECL_CONTEXT(found_var) = active_function;
+                DECL_ATTRIBUTES(found_var) =
+                    tree_cons(get_identifier("cket_quant"), NULL_TREE, NULL_TREE);
+                DECL_ARTIFICIAL(found_var) = TREE_THIS_VOLATILE(found_var) =
+                    TREE_SIDE_EFFECTS(found_var) = 1;
+                DECL_INITIAL(found_var) = fold_convert(TREE_TYPE(found_var), found_expr);
+                auto_clean_zeros.insert(found_var);
+                DECL_CHAIN(found_var) = cpu_patch_locals;
+                cpu_patch_locals = found_var;
+                append(&seq,
+                       expand_quantum_program(
+                           build1_loc(at(decl), DECL_EXPR, void_type_node, found_var)));
+                quantum_bsearch_found[decl] = found_var;
+            }
+            prefix = seq;
             QuantumReference hit_ref;
             hit_ref.elements = {hit_val};
             hit_ref.offset = 0;
@@ -2825,19 +2920,65 @@ bool expand_pointer_borrow(tree decl, tree &prefix) {
             if (start > ref.elements.size())
                 start = ref.elements.size();
             prefix = build_empty_stmt(at(decl));
-            size_t found_delim = ref.elements.size();
+            size_t token_start = start;
+            bool exhausted = true;
             for (size_t k = start; k < ref.elements.size(); ++k) {
                 uint8_t ch = 0;
-                if (!static_constant_byte(ref.elements[k], ch))
-                    continue;
-                if (ch == 0)
-                    break;
-                if (delim.find((char)ch) != std::string::npos) {
-                    found_delim = k;
+                if (static_constant_byte(ref.elements[k], ch) &&
+                    !quantum_mutated_storage.count(ref.elements[k])) {
+                    if (ch == 0) {
+                        token_start = k;
+                        break;
+                    }
+                    if (delim.find((char)ch) != std::string::npos) {
+                        token_start = k + 1;
+                        continue;
+                    }
+                    token_start = k;
+                    exhausted = false;
                     break;
                 }
+                if (static_byte_cannot_be_delim_or_nul(ref.elements[k], delim)) {
+                    token_start = k;
+                    exhausted = false;
+                    break;
+                }
+                error_at(
+                    at(decl),
+                    "|c>: quantum strtok cannot scan across a byte whose delimiter or NUL status is superposed");
+                return true;
+            }
+            strtok_last_address = source_addr;
+            if (exhausted) {
+                strtok_next_offset = token_start;
+                DECL_INITIAL(decl) = build_zero_cst(type);
+                prefix = build1_loc(at(decl), DECL_EXPR, void_type_node, decl);
+                return true;
+            }
+            ref.offset = (int64_t)token_start;
+            size_t found_delim = ref.elements.size();
+            for (size_t k = token_start; k < ref.elements.size(); ++k) {
+                uint8_t ch = 0;
+                if (static_constant_byte(ref.elements[k], ch) &&
+                    !quantum_mutated_storage.count(ref.elements[k])) {
+                    if (ch == 0)
+                        break;
+                    if (delim.find((char)ch) != std::string::npos) {
+                        found_delim = k;
+                        break;
+                    }
+                    continue;
+                }
+                if (static_byte_cannot_be_delim_or_nul(ref.elements[k], delim))
+                    continue;
+                error_at(
+                    at(decl),
+                    "|c>: quantum strtok cannot scan across a byte whose delimiter or NUL status is superposed");
+                return true;
             }
             if (found_delim < ref.elements.size()) {
+                quantum_mutated_storage.insert(ref.elements[found_delim]);
+                quantum_value_sets.erase(ref.elements[found_delim]);
                 tree zero_stmt = expand_quantum_program(
                     build2_loc(at(decl),
                                MODIFY_EXPR,
@@ -2849,7 +2990,6 @@ bool expand_pointer_borrow(tree decl, tree &prefix) {
             } else {
                 strtok_next_offset = ref.elements.size();
             }
-            strtok_last_address = source_addr;
             if (!ref.address)
                 ref.address = source_addr;
             quantum_references[decl] = ref;
@@ -3951,8 +4091,13 @@ tree expand_quantum_program(tree value) {
     if (code == MODIFY_EXPR || code == INIT_EXPR || code == PREINCREMENT_EXPR ||
         code == POSTINCREMENT_EXPR || code == PREDECREMENT_EXPR || code == POSTDECREMENT_EXPR) {
         tree target = strip(TREE_OPERAND(value, 0));
-        if (TREE_CODE(target) == VAR_DECL)
+        if (TREE_CODE(target) == VAR_DECL) {
             known_cpu_constants.erase(target);
+            if (code != INIT_EXPR) {
+                quantum_mutated_storage.insert(target);
+                quantum_value_sets.erase(target);
+            }
+        }
         if (code == MODIFY_EXPR && quantum_references.count(target)) {
             QuantumReference rhs_ref;
             tree rhs_val = strip(TREE_OPERAND(value, 1));
@@ -4601,6 +4746,9 @@ tree expand_quantum_program(tree value) {
             if (matches_qfn_cmp(lhs, rhs) || matches_qfn_cmp(rhs, lhs))
                 return value;
         }
+        tree extra = expand_extra_stdlib_relation(value);
+        if (extra)
+            return extra;
         tree search = expand_string_search_relation(value);
         if (search)
             return search;
@@ -4613,9 +4761,6 @@ tree expand_quantum_program(tree value) {
         tree expanded = expand_memory_relation(value);
         if (expanded)
             return expanded;
-        tree extra = expand_extra_stdlib_relation(value);
-        if (extra)
-            return extra;
     }
     if (code == CALL_EXPR) {
         tree fn = get_callee_fndecl(value);
@@ -5112,8 +5257,21 @@ tree expand_quantum_program(tree value) {
             return TREE_OPERAND(value, 1);
         return value;
     }
+    if (code == TRUTH_NOT_EXPR) {
+        tree inner = strip(TREE_OPERAND(value, 0));
+        auto bf = inner ? quantum_bsearch_found.find(inner) : quantum_bsearch_found.end();
+        if (bf != quantum_bsearch_found.end())
+            return fold_convert(
+                TREE_TYPE(value),
+                fold_build1_loc(at(value), TRUTH_NOT_EXPR, boolean_type_node, bf->second));
+    }
     if (code == COND_EXPR) {
-        TREE_OPERAND(value, 0) = expand_quantum_program(TREE_OPERAND(value, 0));
+        tree cstripped = strip(TREE_OPERAND(value, 0));
+        auto bf = cstripped ? quantum_bsearch_found.find(cstripped) : quantum_bsearch_found.end();
+        if (bf != quantum_bsearch_found.end())
+            TREE_OPERAND(value, 0) = bf->second;
+        else
+            TREE_OPERAND(value, 0) = expand_quantum_program(TREE_OPERAND(value, 0));
         tree condition = strip(TREE_OPERAND(value, 0));
         if (TREE_CODE(condition) == INTEGER_CST)
             return expand_quantum_program(TREE_OPERAND(value, integer_zerop(condition) ? 2 : 1));

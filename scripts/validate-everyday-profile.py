@@ -466,6 +466,87 @@ FULL_PROGRAMS = {
         ),
         'static_qasm': True,
     },
+    'stdlib_qsort_const_and_seq': {
+        'src': (
+            '#include <quantum.h>\n#include <stdint.h>\n#include <stdio.h>\n'
+            '#include <stdlib.h>\n#include <string.h>\n'
+            'static int cmp_asc(const void *pa,const void *pb){'
+            'uint8_t a=*(const uint8_t *)pa,b=*(const uint8_t *)pb;'
+            'return (a>b)-(a<b);}\n'
+            'static int cmp_desc(const void *pa,const void *pb){'
+            'uint8_t a=*(const uint8_t *)pa,b=*(const uint8_t *)pb;'
+            'return (a<b)-(a>b);}\n'
+            'int main(void){quant uint8_t a[4]={5,1,4,2},d[4]={5,1,4,2};'
+            'qsort((void *)a,4,sizeof a[0],cmp_asc);'
+            'qsort((void *)d,4,sizeof d[0],cmp_desc);'
+            'char oa[32],od[32];'
+            'snprintf(oa,sizeof oa,"%u,%u,%u,%u",'
+            '(unsigned)measure(a[0]),(unsigned)measure(a[1]),'
+            '(unsigned)measure(a[2]),(unsigned)measure(a[3]));'
+            'snprintf(od,sizeof od,"%u,%u,%u,%u",'
+            '(unsigned)measure(d[0]),(unsigned)measure(d[1]),'
+            '(unsigned)measure(d[2]),(unsigned)measure(d[3]));'
+            'return strcmp(oa,"1,2,4,5")!=0||strcmp(od,"5,4,2,1")!=0;}\n'
+        ),
+        'static_qasm': False,
+    },
+    'stdlib_bsearch_miss_and_superposed': {
+        'src': (
+            '#include <quantum.h>\n#include <stdint.h>\n#include <stdlib.h>\n'
+            'static int cmp_u8(const void *pa,const void *pb){'
+            'uint8_t a=*(const uint8_t *)pa,b=*(const uint8_t *)pb;'
+            'return (a>b)-(a<b);}\n'
+            'int main(void){quant uint8_t arr[4]={2,5,8,11};'
+            'quant uint8_t kmiss=6,khit=8;'
+            'quant uint8_t *pm=(quant uint8_t *)bsearch((const void *)&kmiss,(const void *)arr,4,sizeof arr[0],cmp_u8);'
+            'quant uint8_t *ph=(quant uint8_t *)bsearch((const void *)&khit,(const void *)arr,4,sizeof arr[0],cmp_u8);'
+            'int early_ok=(pm==NULL&&ph!=NULL);'
+            'unsigned vh=ph?(unsigned)measure(*ph):0u;'
+            'quant bool c=superposition(0,1);'
+            'quant uint8_t ks=c?5:6;'
+            'quant uint8_t *ps=(quant uint8_t *)bsearch((const void *)&ks,(const void *)arr,4,sizeof arr[0],cmp_u8);'
+            'quant bool sf=(ps!=NULL);'
+            'unsigned vc=measure(c),vsf=measure(sf);'
+            'reset(kmiss);reset(khit);reset(ks);reset(arr);'
+            'return !early_ok||vh!=8u||vsf!=vc;}\n'
+        ),
+        'static_qasm': False,
+    },
+    'stdlib_snprintf_sscanf_signed_multidigit': {
+        'src': (
+            '#include <quantum.h>\n#include <stdint.h>\n#include <stdio.h>\n'
+            'int main(void){quant bool cu=superposition(0,1);'
+            'quant uint16_t xu=cu?3:42;quant char bu[8]={0};'
+            'quant int nu=snprintf((char *)bu,sizeof bu,"v=%u",(unsigned)xu);'
+            'quant unsigned ou=0;quant int su=sscanf((const char *)bu,"v=%u",&ou);'
+            'int vcu=measure(cu),vnu=measure(nu),vsu=measure(su);'
+            'unsigned vxu=measure(xu),vou=measure(ou);'
+            'reset(xu);reset(bu);'
+            'if(vsu!=1||vou!=vxu||vnu!=(vcu?3:4))return 1;'
+            'quant bool cs=superposition(0,1);'
+            'quant int16_t xs=cs?-12:7;quant char bs[8]={0};'
+            'quant int ns=snprintf((char *)bs,sizeof bs,"v=%d",(int)xs);'
+            'quant int os=0;quant int ss=sscanf((const char *)bs,"v=%d",&os);'
+            'int vcs=measure(cs),vns=measure(ns),vss=measure(ss);'
+            'int vxs=measure(xs),vos=measure(os);'
+            'reset(xs);reset(bs);'
+            'return vss!=1||vos!=vxs||vns!=(vcs?5:3);}\n'
+        ),
+        'static_qasm': False,
+    },
+    'stdlib_strtok_leading_and_exhaust': {
+        'src': (
+            '#include <quantum.h>\n#include <string.h>\n'
+            'int main(void){quant char s[8]=",,a,b";'
+            'quant char *t1=strtok((char *)s,",");'
+            'quant char *t2=strtok(NULL,",");'
+            'quant char *t3=strtok(NULL,",");'
+            'int tok_ok=(t1!=NULL&&t2!=NULL&&t3==NULL);'
+            'int c1=t1?measure(*t1):0,c2=t2?measure(*t2):0;'
+            'reset(s);return !tok_ok||c1!=\'a\'||c2!=\'b\';}\n'
+        ),
+        'static_qasm': False,
+    },
 }
 
 PRE_NEGATIVE = {
@@ -558,6 +639,31 @@ FULL_NEGATIVE = {
         'static quant uint8_t inf(quant uint8_t x){return inf(x);}\n'
         'int main(void){quant uint8_t x=1;quant uint8_t y=inf(x);measure(y);measure(x);}\n',
         ('recursion', 'recursive', 'finite', 'bound'),
+    ),
+    'qsort_nondirect_comparator': (
+        '#include <quantum.h>\n#include <stdint.h>\n#include <stdlib.h>\n'
+        'static int cmp_mod3(const void *pa,const void *pb){'
+        'uint8_t a=*(const uint8_t *)pa%3,b=*(const uint8_t *)pb%3;return (a>b)-(a<b);}\n'
+        'int main(void){quant uint8_t a[4]={5,1,4,2};'
+        'qsort((void *)a,4,sizeof a[0],cmp_mod3);reset(a);return 0;}\n',
+        ('qsort', 'comparator'),
+    ),
+    'bsearch_nondirect_comparator': (
+        '#include <quantum.h>\n#include <stdint.h>\n#include <stdlib.h>\n'
+        'static int cmp_mod3(const void *pa,const void *pb){'
+        'uint8_t a=*(const uint8_t *)pa%3,b=*(const uint8_t *)pb%3;return (a>b)-(a<b);}\n'
+        'int main(void){quant uint8_t a[4]={1,2,4,5},k=4;'
+        'quant uint8_t *p=(quant uint8_t *)bsearch((const void *)&k,(const void *)a,4,sizeof a[0],cmp_mod3);'
+        'reset(a);reset(k);return p!=NULL;}\n',
+        ('bsearch', 'comparator'),
+    ),
+    'strtok_superposed_delim': (
+        '#include <quantum.h>\n#include <string.h>\n'
+        'int main(void){quant bool c=superposition(0,1);'
+        'quant char s[4]={c?\',\':\'x\',\'a\',0};'
+        'quant char *t=strtok((char *)s,",");'
+        'int vc=measure(c),vt=t?measure(*t):0;reset(s);return vc+vt;}\n',
+        ('strtok', 'superposed', 'delimiter'),
     ),
 }
 

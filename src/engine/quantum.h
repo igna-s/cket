@@ -82,6 +82,7 @@ int qc_apply_index(qc_context *context,
 int qc_document(qc_context *context, const char *ir, int validation, int ignore_measurements);
 int qc_qasm(const qc_context *context, FILE *output);
 void qc_resources(const qc_context *context, FILE *output);
+int qc_metrics_json(const qc_context *context, FILE *output, double synthesis_ms);
 unsigned qc_qubits(const qc_context *context);
 /* Dense extent; zero for nonsimulating or sparse contexts. Sparse enumeration
  * uses qc_sparse_size/entry; qc_amplitude still queries a low-size_t label. */

@@ -4400,6 +4400,60 @@ tree lower_node(tree value) {
                 "|c>: classical call arguments cannot read quantum values; measure explicitly");
             return value;
         }
+        auto contains_cket_runtime_call = [](tree root_node) -> bool {
+            if (!root_node)
+                return false;
+            auto probe = [](tree *sub, int *walk, void *) -> tree {
+                if (*sub && TREE_CODE(*sub) == CALL_EXPR) {
+                    tree fn = get_callee_fndecl(*sub);
+                    if (fn && name_of(fn).compare(0, 7, "__cket_") == 0)
+                        return *sub;
+                }
+                if (DECL_P(*sub) || TYPE_P(*sub))
+                    *walk = 0;
+                return NULL_TREE;
+            };
+            return walk_tree(&root_node, probe, nullptr, nullptr) != NULL_TREE;
+        };
+        if (CALL_EXPR_FN(value))
+            CALL_EXPR_FN(value) = lower_node(CALL_EXPR_FN(value));
+        if (CALL_EXPR_STATIC_CHAIN(value))
+            CALL_EXPR_STATIC_CHAIN(value) = lower_node(CALL_EXPR_STATIC_CHAIN(value));
+        int nargs = call_expr_nargs(value);
+        bool has_cket_arg = false;
+        for (int i = 0; i < nargs; ++i) {
+            CALL_EXPR_ARG(value, i) = lower_node(CALL_EXPR_ARG(value, i));
+            if (contains_cket_runtime_call(CALL_EXPR_ARG(value, i)))
+                has_cket_arg = true;
+        }
+        if (has_cket_arg && nargs >= 2) {
+            tree seq = alloc_stmt_list();
+            bool any_hoisted = false;
+            for (int i = 0; i < nargs; ++i) {
+                tree arg = CALL_EXPR_ARG(value, i);
+                tree s = strip(arg);
+                if (!arg || !TREE_TYPE(arg) || VOID_TYPE_P(TREE_TYPE(arg)) ||
+                    !COMPLETE_TYPE_P(TREE_TYPE(arg)) || TREE_CODE(s) == INTEGER_CST ||
+                    TREE_CODE(s) == REAL_CST || TREE_CODE(s) == STRING_CST ||
+                    TREE_CODE(s) == ADDR_EXPR)
+                    continue;
+                std::string tname = "__cket_carg_" + std::to_string(next_cpu_arg_temp++);
+                tree atype = TYPE_MAIN_VARIANT(TREE_TYPE(arg));
+                tree tmp = build_decl(at(value), VAR_DECL, get_identifier(tname.c_str()), atype);
+                DECL_CONTEXT(tmp) = active_function;
+                DECL_ARTIFICIAL(tmp) = 1;
+                DECL_CHAIN(tmp) = cpu_patch_locals;
+                cpu_patch_locals = tmp;
+                append(&seq, build1_loc(at(value), DECL_EXPR, void_type_node, tmp));
+                append(&seq,
+                       build2_loc(at(value), MODIFY_EXPR, atype, tmp, fold_convert(atype, arg)));
+                CALL_EXPR_ARG(value, i) = fold_convert(TREE_TYPE(arg), tmp);
+                any_hoisted = true;
+            }
+            if (any_hoisted)
+                return build2_loc(at(value), COMPOUND_EXPR, TREE_TYPE(value), seq, value);
+        }
+        return value;
     }
     if (quantum(value)) {
         error_at(

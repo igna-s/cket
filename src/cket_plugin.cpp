@@ -146,6 +146,11 @@ std::vector<tree> file_scope_quantum_vars;
 tree strtok_last_address = NULL_TREE;
 uint64_t strtok_next_offset = 0;
 bool compile_only_mode = false;
+std::map<tree, tree> quantum_bsearch_found;
+std::map<tree, std::set<uint64_t>> quantum_value_sets;
+std::map<std::vector<tree>, std::set<uint64_t>> quantum_definite_multiset_members;
+std::set<tree> quantum_mutated_storage;
+unsigned next_cpu_arg_temp = 0;
 
 bool quantum_function(tree fn) {
     if (!fn || TREE_CODE(fn) != FUNCTION_DECL)
@@ -801,6 +806,11 @@ void clear_function_state() {
     cpu_patch_locals = NULL_TREE;
     strtok_last_address = NULL_TREE;
     strtok_next_offset = 0;
+    quantum_bsearch_found.clear();
+    quantum_value_sets.clear();
+    quantum_definite_multiset_members.clear();
+    quantum_mutated_storage.clear();
+    next_cpu_arg_temp = 0;
     expanded_product_leaves = 0;
     counted_saves.clear();
     expression_saves.clear();

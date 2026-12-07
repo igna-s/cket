@@ -707,77 +707,292 @@ int static_zero_or_nonzero_byte(tree expr, unsigned depth = 0) {
     return -1;
 }
 
-bool qsort_comparator_is_descending(tree cmp_fn) {
-    if (!cmp_fn || TREE_CODE(cmp_fn) != FUNCTION_DECL || !DECL_SAVED_TREE(cmp_fn))
-        return false;
+enum class QsortComparatorKind { Unsupported, Ascending, Descending };
+
+static int comparator_param_origin(tree expr,
+                                   const std::map<tree, int> &value_origins,
+                                   const std::map<tree, int> &ptr_origins,
+                                   tree expected_etype) {
+    if (!expr)
+        return -1;
+    while (CONVERT_EXPR_P(expr) || TREE_CODE(expr) == NON_LVALUE_EXPR)
+        expr = TREE_OPERAND(expr, 0);
+    if (TREE_CODE(expr) == VAR_DECL) {
+        auto it = value_origins.find(expr);
+        return it != value_origins.end() ? it->second : -1;
+    }
+    if (TREE_CODE(expr) == INDIRECT_REF) {
+        tree loaded_type = TYPE_MAIN_VARIANT(TREE_TYPE(expr));
+        tree want_type = TYPE_MAIN_VARIANT(expected_etype);
+        if (!loaded_type || !want_type ||
+            TYPE_PRECISION(loaded_type) != TYPE_PRECISION(want_type) ||
+            SCALAR_FLOAT_TYPE_P(loaded_type) != SCALAR_FLOAT_TYPE_P(want_type) ||
+            (!SCALAR_FLOAT_TYPE_P(loaded_type) &&
+             TYPE_UNSIGNED(loaded_type) != TYPE_UNSIGNED(want_type)))
+            return -1;
+        tree ptr = TREE_OPERAND(expr, 0);
+        while (CONVERT_EXPR_P(ptr) || TREE_CODE(ptr) == NON_LVALUE_EXPR)
+            ptr = TREE_OPERAND(ptr, 0);
+        auto it = ptr_origins.find(ptr);
+        return it != ptr_origins.end() ? it->second : -1;
+    }
+    return -1;
+}
+
+// Recognize only direct three-way comparisons (ascending or descending) on
+// unmodified element values matching expected_etype; reject custom keys/hash/mod.
+QsortComparatorKind classify_scalar_comparator(tree cmp_fn, tree expected_etype) {
+    if (!cmp_fn || TREE_CODE(cmp_fn) != FUNCTION_DECL || !DECL_SAVED_TREE(cmp_fn) ||
+        !expected_etype)
+        return QsortComparatorKind::Unsupported;
     tree p0 = DECL_ARGUMENTS(cmp_fn), p1 = p0 ? DECL_CHAIN(p0) : NULL_TREE;
-    if (!p0 || !p1)
-        return false;
-    std::map<tree, int> origins{{p0, 0}, {p1, 1}};
-    tree body = DECL_SAVED_TREE(cmp_fn);
-    auto collect_origins = [](tree *node, int *walk, void *data) -> tree {
-        auto &orig = *static_cast<std::map<tree, int> *>(data);
-        if (TREE_CODE(*node) == DECL_EXPR) {
-            tree v = DECL_EXPR_DECL(*node);
+    if (!p0 || !p1 || DECL_CHAIN(p1))
+        return QsortComparatorKind::Unsupported;
+    std::map<tree, int> ptr_origins{{p0, 0}, {p1, 1}};
+    std::map<tree, int> value_origins;
+
+    struct WalkCtx {
+        std::map<tree, int> *ptr_origins;
+        std::map<tree, int> *value_origins;
+        tree expected_etype;
+        int direction = 0; // +1 ascending, -1 descending
+        bool invalid = false;
+    } ctx{&ptr_origins, &value_origins, expected_etype};
+
+    auto inspect_stmt = [](tree *node, int *walk, void *data) -> tree {
+        auto &w = *static_cast<WalkCtx *>(data);
+        if (w.invalid) {
+            *walk = 0;
+            return *node;
+        }
+        tree n = *node;
+        enum tree_code code = TREE_CODE(n);
+        if (code == CALL_EXPR || code == FOR_STMT || code == WHILE_STMT || code == DO_STMT ||
+            code == GOTO_EXPR || code == SWITCH_STMT || code == ASM_EXPR) {
+            w.invalid = true;
+            *walk = 0;
+            return n;
+        }
+        if (code == DECL_EXPR) {
+            tree v = DECL_EXPR_DECL(n);
             tree init = DECL_INITIAL(v);
             if (init) {
-                auto check_param = [](tree *sub, int *w, void *pdata) -> tree {
-                    auto &m = *static_cast<std::map<tree, int> *>(pdata);
-                    if (m.count(*sub))
-                        return *sub;
-                    if (DECL_P(*sub) || TYPE_P(*sub))
-                        *w = 0;
-                    return NULL_TREE;
-                };
-                tree p = walk_tree(&init, check_param, &orig, nullptr);
-                if (p)
-                    orig[v] = orig[p];
-            }
-        }
-        if (DECL_P(*node) || TYPE_P(*node))
-            *walk = 0;
-        return NULL_TREE;
-    };
-    walk_tree(&body, collect_origins, &origins, nullptr);
-
-    struct DirState {
-        std::map<tree, int> *origins;
-        int direction;
-    } dstate{&origins, 0};
-
-    auto inspect_ret = [](tree *node, int *walk, void *data) -> tree {
-        auto &st = *static_cast<DirState *>(data);
-        auto &orig = *st.origins;
-        if (TREE_CODE(*node) == RETURN_EXPR && TREE_OPERAND(*node, 0)) {
-            tree expr = TREE_OPERAND(*node, 0);
-            if (TREE_CODE(expr) == MODIFY_EXPR || TREE_CODE(expr) == INIT_EXPR)
-                expr = TREE_OPERAND(expr, 1);
-            expr = strip(expr);
-            if (TREE_CODE(expr) == MINUS_EXPR) {
-                tree l = strip(TREE_OPERAND(expr, 0)), r = strip(TREE_OPERAND(expr, 1));
-                if ((TREE_CODE(l) == GT_EXPR && TREE_CODE(r) == LT_EXPR) ||
-                    (TREE_CODE(l) == GE_EXPR && TREE_CODE(r) == LE_EXPR)) {
-                    tree ll = strip(TREE_OPERAND(l, 0)), lr = strip(TREE_OPERAND(l, 1));
-                    if (orig.count(ll) && orig.count(lr)) {
-                        if (orig[ll] == 1 && orig[lr] == 0)
-                            st.direction = -1;
-                        else if (orig[ll] == 0 && orig[lr] == 1)
-                            st.direction = 1;
+                if (TREE_CODE(TREE_TYPE(v)) == POINTER_TYPE) {
+                    tree p = init;
+                    while (CONVERT_EXPR_P(p) || TREE_CODE(p) == NON_LVALUE_EXPR)
+                        p = TREE_OPERAND(p, 0);
+                    if (w.ptr_origins->count(p)) {
+                        (*w.ptr_origins)[v] = (*w.ptr_origins)[p];
+                        *walk = 0;
+                        return NULL_TREE;
                     }
-                } else if (orig.count(l) && orig.count(r)) {
-                    if (orig[l] == 1 && orig[r] == 0)
-                        st.direction = -1;
-                    else if (orig[l] == 0 && orig[r] == 1)
-                        st.direction = 1;
+                    w.invalid = true;
+                    *walk = 0;
+                    return n;
+                }
+                int orig = comparator_param_origin(
+                    init, *w.value_origins, *w.ptr_origins, w.expected_etype);
+                if (orig >= 0) {
+                    (*w.value_origins)[v] = orig;
+                    *walk = 0;
+                    return NULL_TREE;
+                }
+                w.invalid = true;
+                *walk = 0;
+                return n;
+            }
+            *walk = 0;
+            return NULL_TREE;
+        }
+        if (code == MODIFY_EXPR) {
+            tree lhs = strip(TREE_OPERAND(n, 0));
+            tree rhs = TREE_OPERAND(n, 1);
+            if (TREE_CODE(lhs) == VAR_DECL && !TREE_STATIC(lhs) && !DECL_EXTERNAL(lhs)) {
+                int orig = comparator_param_origin(
+                    rhs, *w.value_origins, *w.ptr_origins, w.expected_etype);
+                if (orig >= 0 && !w.value_origins->count(lhs)) {
+                    (*w.value_origins)[lhs] = orig;
+                    *walk = 0;
+                    return NULL_TREE;
                 }
             }
+            w.invalid = true;
+            *walk = 0;
+            return n;
         }
-        if (DECL_P(*node) || TYPE_P(*node))
+        if (code == RETURN_EXPR) {
+            tree rexpr = TREE_OPERAND(n, 0);
+            if (!rexpr) {
+                w.invalid = true;
+                *walk = 0;
+                return n;
+            }
+            if (TREE_CODE(rexpr) == MODIFY_EXPR || TREE_CODE(rexpr) == INIT_EXPR)
+                rexpr = TREE_OPERAND(rexpr, 1);
+            while (CONVERT_EXPR_P(rexpr) || TREE_CODE(rexpr) == NON_LVALUE_EXPR)
+                rexpr = TREE_OPERAND(rexpr, 0);
+            auto direct_eval = [&](tree e) -> int {
+                while (CONVERT_EXPR_P(e) || TREE_CODE(e) == NON_LVALUE_EXPR)
+                    e = TREE_OPERAND(e, 0);
+                if (TREE_CODE(e) == MINUS_EXPR) {
+                    tree l = e ? TREE_OPERAND(e, 0) : NULL_TREE;
+                    tree r = e ? TREE_OPERAND(e, 1) : NULL_TREE;
+                    while (l && (CONVERT_EXPR_P(l) || TREE_CODE(l) == NON_LVALUE_EXPR))
+                        l = TREE_OPERAND(l, 0);
+                    while (r && (CONVERT_EXPR_P(r) || TREE_CODE(r) == NON_LVALUE_EXPR))
+                        r = TREE_OPERAND(r, 0);
+                    auto rel = [&](tree c) -> int {
+                        if (!c || (TREE_CODE(c) != LT_EXPR && TREE_CODE(c) != GT_EXPR))
+                            return 0;
+                        int lo = comparator_param_origin(
+                            TREE_OPERAND(c, 0), *w.value_origins, *w.ptr_origins, w.expected_etype);
+                        int ro = comparator_param_origin(
+                            TREE_OPERAND(c, 1), *w.value_origins, *w.ptr_origins, w.expected_etype);
+                        if ((lo != 0 || ro != 1) && (lo != 1 || ro != 0))
+                            return 0;
+                        bool lt_01 = (TREE_CODE(c) == LT_EXPR && lo == 0) ||
+                                     (TREE_CODE(c) == GT_EXPR && lo == 1);
+                        return lt_01 ? -1 : 1;
+                    };
+                    int dl = rel(l), dr = rel(r);
+                    if (dl == 1 && dr == -1)
+                        return 1;
+                    if (dl == -1 && dr == 1)
+                        return -1;
+                    int lo = comparator_param_origin(
+                        l, *w.value_origins, *w.ptr_origins, w.expected_etype);
+                    int ro = comparator_param_origin(
+                        r, *w.value_origins, *w.ptr_origins, w.expected_etype);
+                    if (lo >= 0 && ro >= 0 && lo != ro && !SCALAR_FLOAT_TYPE_P(w.expected_etype) &&
+                        TYPE_PRECISION(TREE_TYPE(e)) > TYPE_PRECISION(w.expected_etype))
+                        return (lo == 0 && ro == 1) ? 1 : -1;
+                }
+                if (TREE_CODE(e) == COND_EXPR) {
+                    tree cond = TREE_OPERAND(e, 0);
+                    while (cond && (CONVERT_EXPR_P(cond) || TREE_CODE(cond) == NON_LVALUE_EXPR))
+                        cond = TREE_OPERAND(cond, 0);
+                    if (cond && (TREE_CODE(cond) == LT_EXPR || TREE_CODE(cond) == GT_EXPR)) {
+                        int lo = comparator_param_origin(TREE_OPERAND(cond, 0),
+                                                         *w.value_origins,
+                                                         *w.ptr_origins,
+                                                         w.expected_etype);
+                        int ro = comparator_param_origin(TREE_OPERAND(cond, 1),
+                                                         *w.value_origins,
+                                                         *w.ptr_origins,
+                                                         w.expected_etype);
+                        if ((lo == 0 && ro == 1) || (lo == 1 && ro == 0)) {
+                            int cr = ((TREE_CODE(cond) == LT_EXPR && lo == 0) ||
+                                      (TREE_CODE(cond) == GT_EXPR && lo == 1))
+                                         ? -1
+                                         : 1;
+                            tree t1 = strip(TREE_OPERAND(e, 1));
+                            if (t1 && TREE_CODE(t1) == INTEGER_CST && tree_fits_shwi_p(t1)) {
+                                int64_t v1 = tree_to_shwi(t1);
+                                int s1 = v1 > 0 ? 1 : (v1 < 0 ? -1 : 0);
+                                if (s1 != 0) {
+                                    tree t2 = strip(TREE_OPERAND(e, 2));
+                                    if (t2 && TREE_CODE(t2) == INTEGER_CST &&
+                                        tree_fits_shwi_p(t2)) {
+                                        int64_t v2 = tree_to_shwi(t2);
+                                        int s2 = v2 > 0 ? 1 : (v2 < 0 ? -1 : 0);
+                                        if (s2 * s1 <= 0)
+                                            return cr * s1;
+                                    } else if (t2 && TREE_CODE(t2) == COND_EXPR) {
+                                        tree c2 = strip(TREE_OPERAND(t2, 0));
+                                        if (c2 && (TREE_CODE(c2) == LT_EXPR ||
+                                                   TREE_CODE(c2) == GT_EXPR)) {
+                                            int l2 = comparator_param_origin(TREE_OPERAND(c2, 0),
+                                                                             *w.value_origins,
+                                                                             *w.ptr_origins,
+                                                                             w.expected_etype);
+                                            int r2 = comparator_param_origin(TREE_OPERAND(c2, 1),
+                                                                             *w.value_origins,
+                                                                             *w.ptr_origins,
+                                                                             w.expected_etype);
+                                            if ((l2 == 0 && r2 == 1) || (l2 == 1 && r2 == 0)) {
+                                                int cr2 = ((TREE_CODE(c2) == LT_EXPR && l2 == 0) ||
+                                                           (TREE_CODE(c2) == GT_EXPR && l2 == 1))
+                                                              ? -1
+                                                              : 1;
+                                                tree y2 = strip(TREE_OPERAND(t2, 1));
+                                                tree z2 = strip(TREE_OPERAND(t2, 2));
+                                                if (cr2 == -cr && y2 &&
+                                                    TREE_CODE(y2) == INTEGER_CST &&
+                                                    tree_fits_shwi_p(y2) && z2 &&
+                                                    TREE_CODE(z2) == INTEGER_CST &&
+                                                    tree_fits_shwi_p(z2) && tree_to_shwi(z2) == 0) {
+                                                    int64_t vy2 = tree_to_shwi(y2);
+                                                    int sy2 = vy2 > 0 ? 1 : (vy2 < 0 ? -1 : 0);
+                                                    if (sy2 == -s1)
+                                                        return cr * s1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return 0;
+            };
+            int d = direct_eval(rexpr);
+            if (d == 0 || (w.direction != 0 && w.direction != d))
+                w.invalid = true;
+            else
+                w.direction = d;
+            *walk = 0;
+            return w.invalid ? n : NULL_TREE;
+        }
+        if (code == COND_EXPR) {
+            w.invalid = true;
+            *walk = 0;
+            return n;
+        }
+        if (DECL_P(n) || TYPE_P(n))
             *walk = 0;
         return NULL_TREE;
     };
-    walk_tree(&body, inspect_ret, &dstate, nullptr);
-    return dstate.direction < 0;
+    tree body = DECL_SAVED_TREE(cmp_fn);
+    walk_tree(&body, inspect_stmt, &ctx, nullptr);
+    if (ctx.invalid || ctx.direction == 0)
+        return QsortComparatorKind::Unsupported;
+    return ctx.direction < 0 ? QsortComparatorKind::Descending : QsortComparatorKind::Ascending;
+}
+
+static bool extract_static_value_set(tree expr, std::set<uint64_t> &out, unsigned depth = 0) {
+    if (!expr || depth > 24)
+        return false;
+    expr = strip(expr);
+    while (expr && TREE_CODE(expr) == SAVE_EXPR)
+        expr = strip(TREE_OPERAND(expr, 0));
+    if (!expr)
+        return false;
+    if (TREE_CODE(expr) == INTEGER_CST) {
+        if (!tree_fits_uhwi_p(expr) && !tree_fits_shwi_p(expr))
+            return false;
+        out.insert(static_cast<uint64_t>(TREE_INT_CST_LOW(expr)));
+        return out.size() <= 16;
+    }
+    if (TREE_CODE(expr) == COND_EXPR) {
+        std::set<uint64_t> a, b;
+        if (!extract_static_value_set(TREE_OPERAND(expr, 1), a, depth + 1) ||
+            !extract_static_value_set(TREE_OPERAND(expr, 2), b, depth + 1))
+            return false;
+        out.insert(a.begin(), a.end());
+        out.insert(b.begin(), b.end());
+        return out.size() <= 16;
+    }
+    if (TREE_CODE(expr) == VAR_DECL) {
+        auto it = quantum_value_sets.find(expr);
+        if (it != quantum_value_sets.end()) {
+            out.insert(it->second.begin(), it->second.end());
+            return out.size() <= 16;
+        }
+        if (!quantum_mutated_storage.count(expr) && DECL_INITIAL(expr))
+            return extract_static_value_set(DECL_INITIAL(expr), out, depth + 1);
+    }
+    return false;
 }
 
 tree expand_extra_stdlib_call(tree call) {
@@ -823,7 +1038,42 @@ tree expand_extra_stdlib_call(tree call) {
         tree cmp_arg = strip(CALL_EXPR_ARG(call, 3));
         if (TREE_CODE(cmp_arg) == ADDR_EXPR)
             cmp_arg = strip(TREE_OPERAND(cmp_arg, 0));
-        bool descending = qsort_comparator_is_descending(cmp_arg);
+        QsortComparatorKind cmp_kind = classify_scalar_comparator(cmp_arg, ref.element_type);
+        if (cmp_kind == QsortComparatorKind::Unsupported) {
+            error_at(
+                at(call),
+                "|c>: quantum qsort requires a direct ascending or descending comparator matching element type");
+            return build_empty_stmt(at(call));
+        }
+        bool descending = cmp_kind == QsortComparatorKind::Descending;
+        bool all_known = true;
+        std::set<uint64_t> union_vals;
+        std::set<uint64_t> definite_vals;
+        for (uint64_t i = 0; i < n; ++i) {
+            std::set<uint64_t> vs;
+            if (!extract_static_value_set(ref.elements[(size_t)ref.offset + i], vs) ||
+                union_vals.size() + vs.size() > 16) {
+                all_known = false;
+            } else {
+                union_vals.insert(vs.begin(), vs.end());
+            }
+            if (vs.size() == 1)
+                definite_vals.insert(*vs.begin());
+        }
+        for (uint64_t i = 0; i < n; ++i) {
+            tree el = ref.elements[(size_t)ref.offset + i];
+            quantum_mutated_storage.insert(el);
+            if (all_known)
+                quantum_value_sets[el] = union_vals;
+            else
+                quantum_value_sets.erase(el);
+        }
+        std::vector<tree> slice_keys(ref.elements.begin() + (size_t)ref.offset,
+                                     ref.elements.begin() + (size_t)ref.offset + n);
+        if (!definite_vals.empty())
+            quantum_definite_multiset_members[slice_keys] = definite_vals;
+        else
+            quantum_definite_multiset_members.erase(slice_keys);
         tree list = alloc_stmt_list();
         tree etype = TYPE_MAIN_VARIANT(ref.element_type);
         uint64_t qsort_id = 0;
@@ -987,42 +1237,198 @@ tree expand_extra_stdlib_call(tree call) {
             return build_zero_cst(TREE_TYPE(call));
         }
         std::string prefix_lit = fmt.substr(0, pct), suffix_lit = fmt.substr(pct + 2);
-        uint64_t needed = prefix_lit.size() + 1 + suffix_lit.size() + 1;
-        if (cap < needed || buf_ref.offset < 0 ||
-            (uint64_t)buf_ref.offset + needed > buf_ref.elements.size()) {
+        bool signed_fmt = fmt[pct + 1] == 'd';
+        tree raw_arg = CALL_EXPR_ARG(call, fmt_idx + 1);
+        tree uncast = raw_arg;
+        while (CONVERT_EXPR_P(uncast) || TREE_CODE(uncast) == NON_LVALUE_EXPR) {
+            tree child = TREE_OPERAND(uncast, 0);
+            if (!child || !INTEGRAL_TYPE_P(TREE_TYPE(child)) ||
+                TYPE_PRECISION(TREE_TYPE(uncast)) < TYPE_PRECISION(TREE_TYPE(child)))
+                break;
+            uncast = child;
+        }
+        auto bound_abs = [&](auto &self,
+                             tree node,
+                             uint64_t &max_abs,
+                             bool &neg_possible,
+                             unsigned depth) -> bool {
+            if (!node || depth > 24)
+                return false;
+            node = strip(node);
+            while (node && TREE_CODE(node) == SAVE_EXPR)
+                node = strip(TREE_OPERAND(node, 0));
+            if (!node || !INTEGRAL_TYPE_P(TREE_TYPE(node)))
+                return false;
+            tree ntype = TREE_TYPE(node);
+            if (TREE_CODE(node) == INTEGER_CST) {
+                if (TYPE_UNSIGNED(ntype) || !signed_fmt) {
+                    if (!tree_fits_uhwi_p(node))
+                        return false;
+                    uint64_t u = tree_to_uhwi(node);
+                    max_abs = u;
+                    neg_possible = false;
+                    return u <= 65535;
+                }
+                if (!tree_fits_shwi_p(node))
+                    return false;
+                int64_t sv = tree_to_shwi(node);
+                uint64_t ab =
+                    sv < 0 ? static_cast<uint64_t>(-(sv + 1)) + 1u : static_cast<uint64_t>(sv);
+                max_abs = ab;
+                neg_possible = sv < 0;
+                return ab <= 65535;
+            }
+            if (TREE_CODE(node) == COND_EXPR) {
+                uint64_t a = 0, b = 0;
+                bool na = false, nb = false;
+                if (!self(self, TREE_OPERAND(node, 1), a, na, depth + 1) ||
+                    !self(self, TREE_OPERAND(node, 2), b, nb, depth + 1))
+                    return false;
+                max_abs = std::max(a, b);
+                neg_possible = na || nb;
+                return true;
+            }
+            if (TREE_CODE(node) == CALL_EXPR && intrinsic(node) == "superposition" &&
+                call_expr_nargs(node) == 2) {
+                tree lo = strip(CALL_EXPR_ARG(node, 0));
+                tree hi = strip(CALL_EXPR_ARG(node, 1));
+                if (lo && hi && TREE_CODE(lo) == INTEGER_CST && TREE_CODE(hi) == INTEGER_CST &&
+                    tree_fits_uhwi_p(lo) && tree_fits_uhwi_p(hi)) {
+                    uint64_t u_hi = tree_to_uhwi(hi);
+                    max_abs = u_hi;
+                    neg_possible = false;
+                    return u_hi <= 65535;
+                }
+            }
+            if (TREE_CODE(node) == VAR_DECL && !quantum_mutated_storage.count(node) &&
+                DECL_INITIAL(node) &&
+                self(self, DECL_INITIAL(node), max_abs, neg_possible, depth + 1))
+                return true;
+            unsigned prec = TYPE_PRECISION(ntype);
+            if (prec > 16)
+                return false;
+            bool is_u = TYPE_UNSIGNED(ntype);
+            max_abs = is_u ? ((uint64_t{1} << prec) - 1) : (uint64_t{1} << (prec - 1));
+            neg_possible = signed_fmt && !is_u && prec > 1;
+            return true;
+        };
+        uint64_t max_abs = 0;
+        bool can_be_neg = false;
+        if (!bound_abs(bound_abs, uncast, max_abs, can_be_neg, 0)) {
+            error_at(
+                at(call),
+                "|c>: quantum snprintf currently supports integers bounded to 16 bits (max |value| <= 65535)");
+            return build_zero_cst(TREE_TYPE(call));
+        }
+        static const uint64_t p10[5] = {1, 10, 100, 1000, 10000};
+        unsigned max_digits = 1;
+        while (max_digits < 5 && max_abs >= p10[max_digits])
+            ++max_digits;
+        unsigned max_chars = max_digits + (can_be_neg ? 1u : 0u);
+        uint64_t needed_max = prefix_lit.size() + max_chars + suffix_lit.size() + 1;
+        if (cap < needed_max || buf_ref.offset < 0 ||
+            (uint64_t)buf_ref.offset + needed_max > buf_ref.elements.size()) {
             error_at(at(call), "|c>: quantum snprintf exceeds buffer capacity or bounds");
             return build_zero_cst(TREE_TYPE(call));
         }
-        tree val = expand_quantum_program(CALL_EXPR_ARG(call, fmt_idx + 1));
-        tree ctype = TYPE_MAIN_VARIANT(buf_ref.element_type);
+        tree val_raw = expand_quantum_program(uncast);
         tree list = alloc_stmt_list();
+        while (TREE_CODE(val_raw) == COMPOUND_EXPR) {
+            append(&list, TREE_OPERAND(val_raw, 0));
+            val_raw = TREE_OPERAND(val_raw, 1);
+        }
+        if (!quantum_pure_expression(val_raw)) {
+            error_at(at(call),
+                     "|c>: quantum snprintf value must be pure; sequence side effects beforehand");
+            return build_zero_cst(TREE_TYPE(call));
+        }
+        location_t loc = at(call);
+        tree utype = max_abs <= 255 ? unsigned_char_type_node : short_unsigned_type_node;
+        tree ctype = TYPE_MAIN_VARIANT(buf_ref.element_type);
+        tree is_neg =
+            can_be_neg
+                ? fold_build2_loc(
+                      loc, LT_EXPR, boolean_type_node, val_raw, build_zero_cst(TREE_TYPE(val_raw)))
+                : boolean_false_node;
+        tree val_u = fold_convert(utype, val_raw);
+        tree abs_v = can_be_neg ? fold_build3_loc(loc,
+                                                  COND_EXPR,
+                                                  utype,
+                                                  is_neg,
+                                                  fold_build1_loc(loc, NEGATE_EXPR, utype, val_u),
+                                                  val_u)
+                                : val_u;
+        std::vector<tree> digits(max_digits);
+        for (unsigned k = 0; k < max_digits; ++k) {
+            tree q = k == 0 ? abs_v
+                            : fold_build2_loc(
+                                  loc, TRUNC_DIV_EXPR, utype, abs_v, build_int_cstu(utype, p10[k]));
+            digits[k] =
+                (k + 1 == max_digits)
+                    ? q
+                    : fold_build2_loc(loc, TRUNC_MOD_EXPR, utype, q, build_int_cstu(utype, 10));
+        }
         size_t pos = (size_t)buf_ref.offset;
-        auto emit_byte = [&](tree bval) {
-            tree dst = buf_ref.elements[pos++];
+        auto emit_byte = [&](tree dst, tree bval) {
+            quantum_mutated_storage.insert(dst);
+            quantum_value_sets.erase(dst);
             append(&list,
-                   expand_quantum_program(build2_loc(at(call),
-                                                     MODIFY_EXPR,
-                                                     TREE_TYPE(dst),
-                                                     dst,
-                                                     fold_convert(TREE_TYPE(dst), bval))));
+                   expand_quantum_program(build2_loc(
+                       loc, MODIFY_EXPR, TREE_TYPE(dst), dst, fold_convert(TREE_TYPE(dst), bval))));
         };
         for (char ch : prefix_lit)
-            emit_byte(build_int_cst(ctype, (unsigned char)ch));
-        tree digit =
-            fold_build2_loc(at(call),
-                            PLUS_EXPR,
-                            ctype,
-                            fold_convert(ctype, build_int_cst(unsigned_char_type_node, '0')),
-                            fold_convert(ctype, val));
-        emit_byte(digit);
-        for (char ch : suffix_lit)
-            emit_byte(build_int_cst(ctype, (unsigned char)ch));
-        emit_byte(build_zero_cst(ctype));
-        return build2_loc(at(call),
-                          COMPOUND_EXPR,
-                          TREE_TYPE(call),
-                          list,
-                          build_int_cst(TREE_TYPE(call), (int)(needed - 1)));
+            emit_byte(buf_ref.elements[pos++], build_int_cst(ctype, (unsigned char)ch));
+        size_t payload_slots = max_chars + suffix_lit.size() + 1;
+        auto slot_for_shape = [&](bool neg_flag, unsigned nd, size_t off, tree prev_byte) -> tree {
+            size_t dstart = neg_flag ? 1u : 0u;
+            size_t dend = dstart + nd;
+            if (neg_flag && off == 0)
+                return build_int_cst(ctype, (unsigned char)'-');
+            if (off >= dstart && off < dend) {
+                tree d = digits[nd - 1 - (off - dstart)];
+                return fold_build2_loc(
+                    loc, PLUS_EXPR, ctype, build_int_cst(ctype, '0'), fold_convert(ctype, d));
+            }
+            if (off >= dend && (off - dend) < suffix_lit.size())
+                return build_int_cst(ctype, (unsigned char)suffix_lit[off - dend]);
+            if (off == dend + suffix_lit.size())
+                return build_zero_cst(ctype);
+            return prev_byte;
+        };
+        for (size_t off = 0; off < payload_slots; ++off) {
+            tree dst = buf_ref.elements[pos++];
+            auto build_for_sign = [&](bool neg_flag) -> tree {
+                tree acc = slot_for_shape(neg_flag, 1, off, dst);
+                for (unsigned nd = 2; nd <= max_digits; ++nd) {
+                    tree has_d = fold_build2_loc(
+                        loc, GE_EXPR, boolean_type_node, abs_v, build_int_cstu(utype, p10[nd - 1]));
+                    tree cand = slot_for_shape(neg_flag, nd, off, dst);
+                    if (!operand_equal_p(cand, acc, 0))
+                        acc = fold_build3_loc(loc, COND_EXPR, ctype, has_d, cand, acc);
+                }
+                return acc;
+            };
+            tree pos_expr = build_for_sign(false);
+            tree out_expr = pos_expr;
+            if (can_be_neg) {
+                tree neg_expr = build_for_sign(true);
+                if (!operand_equal_p(neg_expr, pos_expr, 0))
+                    out_expr = fold_build3_loc(loc, COND_EXPR, ctype, is_neg, neg_expr, pos_expr);
+            }
+            emit_byte(dst, out_expr);
+        }
+        tree ret_type = TREE_TYPE(call);
+        tree written = build_int_cst(ret_type, (int)(prefix_lit.size() + 1 + suffix_lit.size()));
+        for (unsigned nd = 2; nd <= max_digits; ++nd) {
+            tree has_d = fold_build2_loc(
+                loc, GE_EXPR, boolean_type_node, abs_v, build_int_cstu(utype, p10[nd - 1]));
+            written =
+                fold_build2_loc(loc, PLUS_EXPR, ret_type, written, fold_convert(ret_type, has_d));
+        }
+        if (can_be_neg)
+            written =
+                fold_build2_loc(loc, PLUS_EXPR, ret_type, written, fold_convert(ret_type, is_neg));
+        return build2_loc(loc, COMPOUND_EXPR, ret_type, list, written);
     }
 
     if ((fndecl_built_in_p(fn, BUILT_IN_SSCANF) ||
@@ -1053,7 +1459,13 @@ tree expand_extra_stdlib_call(tree call) {
             error_at(at(call), "|c>: quantum sscanf requires a mutable scalar output borrow");
             return build_zero_cst(TREE_TYPE(call));
         }
-        std::string prefix_lit = fmt.substr(0, pct);
+        std::string prefix_lit = fmt.substr(0, pct), suffix_lit = fmt.substr(pct + 2);
+        if (!suffix_lit.empty()) {
+            error_at(
+                at(call),
+                "|c>: quantum sscanf does not yet support trailing literal text after %%u/%%d");
+            return build_zero_cst(TREE_TYPE(call));
+        }
         if (buf_ref.offset < 0 ||
             (uint64_t)buf_ref.offset + prefix_lit.size() + 1 > buf_ref.elements.size() ||
             buf_ref.leaves_per_element != 1 || !INTEGRAL_TYPE_P(buf_ref.element_type) ||
@@ -1061,54 +1473,197 @@ tree expand_extra_stdlib_call(tree call) {
             error_at(at(call), "|c>: quantum sscanf input buffer bounds are too small");
             return build_zero_cst(TREE_TYPE(call));
         }
-        tree match = boolean_true_node;
-        for (size_t k = 0; k < prefix_lit.size(); ++k) {
-            tree ch_elem = buf_ref.elements[(size_t)buf_ref.offset + k];
-            tree eq =
-                fold_build2_loc(at(call),
-                                EQ_EXPR,
-                                boolean_type_node,
-                                fold_convert(integer_type_node, ch_elem),
-                                build_int_cst(integer_type_node, (unsigned char)prefix_lit[k]));
-            match = fold_build2_loc(at(call), TRUTH_ANDIF_EXPR, boolean_type_node, match, eq);
-        }
-        tree digit_elem = buf_ref.elements[(size_t)buf_ref.offset + prefix_lit.size()];
-        tree digit_i = fold_convert(integer_type_node, digit_elem);
-        tree ge0 = fold_build2_loc(
-            at(call), GE_EXPR, boolean_type_node, digit_i, build_int_cst(integer_type_node, '0'));
-        tree le9 = fold_build2_loc(
-            at(call), LE_EXPR, boolean_type_node, digit_i, build_int_cst(integer_type_node, '9'));
-        match = fold_build2_loc(
-            at(call),
-            TRUTH_ANDIF_EXPR,
-            boolean_type_node,
-            match,
-            fold_build2_loc(at(call), TRUTH_ANDIF_EXPR, boolean_type_node, ge0, le9));
-        tree parsed = fold_build2_loc(
-            at(call),
-            MINUS_EXPR,
-            TREE_TYPE(out_ref.elements[(size_t)out_ref.offset]),
-            fold_convert(TREE_TYPE(out_ref.elements[(size_t)out_ref.offset]), digit_elem),
-            build_int_cst(TREE_TYPE(out_ref.elements[(size_t)out_ref.offset]), '0'));
-        tree out_var = out_ref.elements[(size_t)out_ref.offset];
-        tree write =
-            fold_build3_loc(at(call), COND_EXPR, TREE_TYPE(out_var), match, parsed, out_var);
-        tree stmt = expand_quantum_program(
-            build2_loc(at(call), MODIFY_EXPR, TREE_TYPE(out_var), out_var, write));
+        location_t loc = at(call);
+        bool signed_fmt = fmt[pct + 1] == 'd';
+        static uint64_t sscanf_tmp_id = 0;
         tree list = alloc_stmt_list();
-        append(&list, stmt);
-        tree count_val = fold_build3_loc(at(call),
-                                         COND_EXPR,
-                                         TREE_TYPE(call),
-                                         match,
-                                         build_int_cst(TREE_TYPE(call), 1),
-                                         build_zero_cst(TREE_TYPE(call)));
-        return build2_loc(at(call), COMPOUND_EXPR, TREE_TYPE(call), list, count_val);
+        auto make_scan_tmp = [&](tree type, tree initial, const char *tag) -> tree {
+            std::string tname = "__cket_sscanf_" + std::string(tag) + "_" +
+                                std::to_string(auto_clean_zeros.size()) + "_" +
+                                std::to_string(sscanf_tmp_id++);
+            tree decl = build_decl(loc,
+                                   VAR_DECL,
+                                   get_identifier(tname.c_str()),
+                                   build_qualified_type(type, TYPE_QUAL_VOLATILE));
+            DECL_CONTEXT(decl) = active_function;
+            DECL_ATTRIBUTES(decl) = tree_cons(get_identifier("cket_quant"), NULL_TREE, NULL_TREE);
+            DECL_ARTIFICIAL(decl) = TREE_THIS_VOLATILE(decl) = TREE_SIDE_EFFECTS(decl) = 1;
+            DECL_INITIAL(decl) = fold_convert(TREE_TYPE(decl), initial);
+            auto_clean_zeros.insert(decl);
+            DECL_CHAIN(decl) = cpu_patch_locals;
+            cpu_patch_locals = decl;
+            append(&list, build1_loc(loc, DECL_EXPR, void_type_node, decl));
+            return decl;
+        };
+        auto b_and = [loc](tree a, tree b) {
+            return fold_build2_loc(loc,
+                                   BIT_AND_EXPR,
+                                   boolean_type_node,
+                                   fold_convert(boolean_type_node, a),
+                                   fold_convert(boolean_type_node, b));
+        };
+        auto b_or = [loc](tree a, tree b) {
+            return fold_build2_loc(loc,
+                                   BIT_IOR_EXPR,
+                                   boolean_type_node,
+                                   fold_convert(boolean_type_node, a),
+                                   fold_convert(boolean_type_node, b));
+        };
+        auto b_not = [loc](tree a) {
+            return fold_build2_loc(loc,
+                                   BIT_XOR_EXPR,
+                                   boolean_type_node,
+                                   fold_convert(boolean_type_node, a),
+                                   build_int_cstu(boolean_type_node, 1));
+        };
+        tree match = boolean_true_node;
+        if (!prefix_lit.empty()) {
+            tree match_acc = boolean_true_node;
+            for (size_t k = 0; k < prefix_lit.size(); ++k) {
+                tree ch_elem = buf_ref.elements[(size_t)buf_ref.offset + k];
+                tree eq =
+                    fold_build2_loc(loc,
+                                    EQ_EXPR,
+                                    boolean_type_node,
+                                    fold_convert(integer_type_node, ch_elem),
+                                    build_int_cst(integer_type_node, (unsigned char)prefix_lit[k]));
+                match_acc = k == 0 ? eq : b_and(match_acc, eq);
+            }
+            match = make_scan_tmp(boolean_type_node, match_acc, "match");
+        }
+        tree out_var = out_ref.elements[(size_t)out_ref.offset];
+        unsigned out_prec = TYPE_PRECISION(TREE_TYPE(out_var));
+        size_t avail = buf_ref.elements.size() - ((size_t)buf_ref.offset + prefix_lit.size());
+        size_t max_out_chars = (out_prec <= 8 ? 3u : 5u) + (signed_fmt ? 1u : 0u);
+        size_t scan_len = std::min<size_t>(avail, max_out_chars);
+        auto u_type_for_bits = [](unsigned prec) -> tree {
+            if (prec <= 8)
+                return unsigned_char_type_node;
+            if (prec <= 16)
+                return short_unsigned_type_node;
+            if (prec <= 32)
+                return unsigned_type_node;
+            return long_long_unsigned_type_node;
+        };
+        size_t base_pos = (size_t)buf_ref.offset + prefix_lit.size();
+        tree is_neg = boolean_false_node;
+        tree has_sign = boolean_false_node;
+        if (signed_fmt) {
+            tree ch0 = fold_convert(integer_type_node, buf_ref.elements[base_pos]);
+            is_neg = make_scan_tmp(
+                boolean_type_node,
+                fold_build2_loc(
+                    loc, EQ_EXPR, boolean_type_node, ch0, build_int_cst(integer_type_node, '-')),
+                "neg");
+            tree is_pos = fold_build2_loc(
+                loc, EQ_EXPR, boolean_type_node, ch0, build_int_cst(integer_type_node, '+'));
+            has_sign = make_scan_tmp(boolean_type_node, b_or(is_neg, is_pos), "sign");
+        }
+        tree acc = NULL_TREE;
+        tree has_digit = boolean_false_node;
+        tree active = boolean_true_node;
+        for (size_t step = 0; step < scan_len; ++step) {
+            tree ch = buf_ref.elements[base_pos + step];
+            tree chi = fold_convert(integer_type_node, ch);
+            tree is_dig =
+                make_scan_tmp(boolean_type_node,
+                              b_and(fold_build2_loc(loc,
+                                                    GE_EXPR,
+                                                    boolean_type_node,
+                                                    chi,
+                                                    build_int_cst(integer_type_node, '0')),
+                                    fold_build2_loc(loc,
+                                                    LE_EXPR,
+                                                    boolean_type_node,
+                                                    chi,
+                                                    build_int_cst(integer_type_node, '9'))),
+                              "dig");
+            tree step_type = step <= 1 ? unsigned_char_type_node
+                                       : (step <= 3 ? short_unsigned_type_node
+                                                    : (out_prec <= 16 ? short_unsigned_type_node
+                                                                      : unsigned_type_node));
+            tree dval = fold_build2_loc(loc,
+                                        MINUS_EXPR,
+                                        step_type,
+                                        fold_convert(step_type, ch),
+                                        build_int_cstu(step_type, '0'));
+            if (step == 0 && signed_fmt) {
+                tree take0 =
+                    make_scan_tmp(boolean_type_node, b_and(b_not(has_sign), is_dig), "take");
+                acc = make_scan_tmp(
+                    step_type,
+                    fold_build3_loc(
+                        loc, COND_EXPR, step_type, take0, dval, build_zero_cst(step_type)),
+                    "acc");
+                has_digit = take0;
+                active = make_scan_tmp(boolean_type_node, b_or(has_sign, take0), "act");
+            } else if (step == 0) {
+                acc = make_scan_tmp(
+                    step_type,
+                    fold_build3_loc(
+                        loc, COND_EXPR, step_type, is_dig, dval, build_zero_cst(step_type)),
+                    "acc");
+                has_digit = is_dig;
+                active = is_dig;
+            } else {
+                tree take = make_scan_tmp(boolean_type_node, b_and(active, is_dig), "take");
+                tree prev = fold_convert(step_type, acc);
+                tree next_v = fold_build2_loc(
+                    loc,
+                    PLUS_EXPR,
+                    step_type,
+                    fold_build2_loc(loc, MULT_EXPR, step_type, prev, build_int_cstu(step_type, 10)),
+                    dval);
+                acc = make_scan_tmp(step_type,
+                                    fold_build3_loc(loc, COND_EXPR, step_type, take, next_v, prev),
+                                    "acc");
+                has_digit = make_scan_tmp(boolean_type_node, b_or(has_digit, take), "hdig");
+                active = take;
+            }
+        }
+        tree ok = make_scan_tmp(
+            boolean_type_node, prefix_lit.empty() ? has_digit : b_and(match, has_digit), "ok");
+        tree out_u_type = u_type_for_bits(out_prec);
+        tree acc_u = fold_convert(out_u_type, acc);
+        tree final_val = NULL_TREE;
+        if (signed_fmt) {
+            tree neg_u = fold_build1_loc(loc, NEGATE_EXPR, out_u_type, acc_u);
+            tree signed_u =
+                make_scan_tmp(out_u_type,
+                              fold_build3_loc(loc, COND_EXPR, out_u_type, is_neg, neg_u, acc_u),
+                              "fval");
+            final_val = fold_convert(TREE_TYPE(out_var), signed_u);
+        } else {
+            final_val = fold_convert(TREE_TYPE(out_var), acc_u);
+        }
+        tree write = fold_build3_loc(loc, COND_EXPR, TREE_TYPE(out_var), ok, final_val, out_var);
+        quantum_mutated_storage.insert(out_var);
+        quantum_value_sets.erase(out_var);
+        append(&list, build2_loc(loc, MODIFY_EXPR, TREE_TYPE(out_var), out_var, write));
+        tree expanded = expand_quantum_program(list);
+        tree count_val = fold_convert(TREE_TYPE(call), ok);
+        return build2_loc(loc, COMPOUND_EXPR, TREE_TYPE(call), expanded, count_val);
     }
 
     return NULL_TREE;
 }
 
-tree expand_extra_stdlib_relation(tree) {
-    return NULL_TREE;
+tree expand_extra_stdlib_relation(tree value) {
+    if (!value)
+        return NULL_TREE;
+    enum tree_code code = TREE_CODE(value);
+    if (code != EQ_EXPR && code != NE_EXPR)
+        return NULL_TREE;
+    tree left = strip(TREE_OPERAND(value, 0)), right = strip(TREE_OPERAND(value, 1));
+    if (left && integer_zerop(left))
+        std::swap(left, right);
+    if (!left || !right || !integer_zerop(right))
+        return NULL_TREE;
+    auto found = quantum_bsearch_found.find(left);
+    if (found == quantum_bsearch_found.end())
+        return NULL_TREE;
+    tree flag = found->second;
+    if (code == EQ_EXPR)
+        flag = fold_build1_loc(at(value), TRUTH_NOT_EXPR, boolean_type_node, flag);
+    return fold_convert(TREE_TYPE(value), flag);
 }

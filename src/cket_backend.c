@@ -1,6 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
 #include "quantum.h"
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 int main(int argc, char **argv) {
     const char *binding_path = NULL, *ctype_locale = NULL;
@@ -18,10 +20,10 @@ int main(int argc, char **argv) {
     }
     if (argc < 3 || !valid_options ||
         (strcmp(argv[1], "--validate") && strcmp(argv[1], "--emit-qasm") &&
-         strcmp(argv[1], "--resources") && strcmp(argv[1], "--state") &&
-         strcmp(argv[1], "--specialize-ctype"))) {
+         strcmp(argv[1], "--resources") && strcmp(argv[1], "--metrics") &&
+         strcmp(argv[1], "--state") && strcmp(argv[1], "--specialize-ctype"))) {
         fputs(
-            "usage: cket_backend --validate|--emit-qasm|--resources|--state|--specialize-ctype quantum-ir.json [--no-tables] [--bindings values.json] [--ctype-locale name]\n",
+            "usage: cket_backend --validate|--emit-qasm|--resources|--metrics|--state|--specialize-ctype quantum-ir.json [--no-tables] [--bindings values.json] [--ctype-locale name]\n",
             stderr);
         return 2;
     }
@@ -67,18 +69,25 @@ int main(int argc, char **argv) {
         qc_destroy(c);
         return ferror(stdout) != 0;
     }
+    struct timespec t0 = {0}, t1 = {0};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     if (!c || !qc_document(c, text, validate, state)) {
         fprintf(stderr, "|c> backend: %s\n", qc_error(c));
         free(text);
         qc_destroy(c);
         return 1;
     }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double synthesis_ms =
+        (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
     free(text);
     int result = 0;
     if (!strcmp(argv[1], "--emit-qasm"))
         result = !qc_qasm(c, stdout);
     else if (!strcmp(argv[1], "--resources"))
         qc_resources(c, stdout);
+    else if (!strcmp(argv[1], "--metrics"))
+        result = !qc_metrics_json(c, stdout, synthesis_ms);
     else if (state) {
         printf("{\"qubits\":%u,\"amplitudes\":[", qc_qubits(c));
         int first = 1;

@@ -2523,6 +2523,173 @@ void qc_resources(const qc_context *c, FILE *f) {
             c->plan_hits);
 }
 
+int qc_metrics_json(const qc_context *c, FILE *f, double synthesis_ms) {
+    if (!c || !f || c->structural)
+        return 0;
+    locale_t numeric = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!numeric)
+        return 0;
+    locale_t previous = uselocale(numeric);
+    if (!previous) {
+        freelocale(numeric);
+        return 0;
+    }
+    uint64_t dec_toffoli = 0, dec_cnot = 0, dec_t = 0, dec_h = 0, dec_x = 0, dec_s = 0, dec_rz = 0,
+             dec_measure = 0, dec_reset = 0, open_controls = 0;
+    unsigned max_mcx = 0;
+    for (size_t i = 0; i < c->ngates; ++i) {
+        const qc_gate *g = &c->gates[i];
+        unsigned n = qc_mask_pop(g->mask);
+        if (g->kind == QC_X || g->kind == QC_H || g->kind == QC_PHASE) {
+            unsigned open = qc_mask_pop(qc_mask_andnot(g->mask, g->pattern));
+            open_controls += open;
+            dec_x += (uint64_t)open * 2u;
+        }
+        if (g->kind == QC_X) {
+            if (n == 0)
+                ++dec_x;
+            else if (n == 1)
+                ++dec_cnot;
+            else {
+                uint64_t k = n == 2 ? 1u : (uint64_t)(2u * n - 3u);
+                dec_toffoli += k;
+                dec_cnot += 6u * k;
+                dec_t += 7u * k;
+                dec_h += 2u * k;
+                dec_s += k;
+                if (n >= 3 && n > max_mcx)
+                    max_mcx = n;
+            }
+        } else if (g->kind == QC_H) {
+            if (n == 0)
+                ++dec_h;
+            else {
+                if (n >= 2) {
+                    uint64_t k = (uint64_t)(2u * n - 2u);
+                    dec_toffoli += k;
+                    dec_cnot += 6u * k;
+                    dec_t += 7u * k;
+                    dec_h += 2u * k;
+                    dec_s += k;
+                    if (n > max_mcx)
+                        max_mcx = n;
+                }
+                dec_cnot += 1u;
+                dec_t += 2u;
+                dec_h += 2u;
+                dec_s += 2u;
+            }
+        } else if (g->kind == QC_PHASE) {
+            if (n == 1)
+                ++dec_rz;
+            else if (n >= 2) {
+                if (n >= 3) {
+                    uint64_t k = (uint64_t)(2u * (n - 2u));
+                    dec_toffoli += k;
+                    dec_cnot += 6u * k;
+                    dec_t += 7u * k;
+                    dec_h += 2u * k;
+                    dec_s += k;
+                    if (n - 1u > max_mcx)
+                        max_mcx = n - 1u;
+                }
+                dec_cnot += 2u;
+                dec_rz += 3u;
+            }
+        } else if (g->kind == QC_MEASURE) {
+            ++dec_measure;
+        } else if (g->kind == QC_RESET) {
+            ++dec_reset;
+        }
+    }
+    unsigned mcx_clean_ancillas_needed = max_mcx >= 3u ? max_mcx - 2u : 0u;
+    uint64_t total_clifford_t_and_rotations = dec_cnot + dec_t + dec_h + dec_x + dec_s + dec_rz;
+    uint64_t logical_total =
+        c->h + c->x + c->cx + c->ccx + c->mcx + c->phase + c->global_phase + c->measure + c->reset;
+    fprintf(f,
+            "{\n"
+            "  \"format\": \"cket.metrics.v1\",\n"
+            "  \"decomposition_model\": \"barenco_vchain_clean_ancilla_clifford_t\",\n"
+            "  \"qubits\": {\n"
+            "    \"logical_peak\": %u,\n"
+            "    \"ancillary_peak\": %u,\n"
+            "    \"history_peak\": %u,\n"
+            "    \"physical\": %u,\n"
+            "    \"mcx_clean_ancillas_needed\": %u\n"
+            "  },\n"
+            "  \"logical_gates\": {\n"
+            "    \"total\": %" PRIu64 ",\n"
+            "    \"h\": %" PRIu64 ",\n"
+            "    \"x\": %" PRIu64 ",\n"
+            "    \"cnot\": %" PRIu64 ",\n"
+            "    \"toffoli\": %" PRIu64 ",\n"
+            "    \"mcx\": %" PRIu64 ",\n"
+            "    \"phase\": %" PRIu64 ",\n"
+            "    \"global_phase\": %" PRIu64 ",\n"
+            "    \"measure\": %" PRIu64 ",\n"
+            "    \"reset\": %" PRIu64 ",\n"
+            "    \"open_controls\": %" PRIu64 ",\n"
+            "    \"max_mcx_controls\": %u,\n"
+            "    \"depth\": %u\n"
+            "  },\n"
+            "  \"decomposed\": {\n"
+            "    \"toffoli_basis_toffolis\": %" PRIu64 ",\n"
+            "    \"cnot\": %" PRIu64 ",\n"
+            "    \"t_count\": %" PRIu64 ",\n"
+            "    \"h\": %" PRIu64 ",\n"
+            "    \"x\": %" PRIu64 ",\n"
+            "    \"s\": %" PRIu64 ",\n"
+            "    \"rz_rotations\": %" PRIu64 ",\n"
+            "    \"measure\": %" PRIu64 ",\n"
+            "    \"reset\": %" PRIu64 ",\n"
+            "    \"total_clifford_t_and_rotations\": %" PRIu64 "\n"
+            "  },\n"
+            "  \"synthesis\": {\n"
+            "    \"synthesis_ms\": %.3f,\n"
+            "    \"json_parses\": %" PRIu64 ",\n"
+            "    \"synthesis_runs\": %" PRIu64 ",\n"
+            "    \"plan_hits\": %" PRIu64 "\n"
+            "  }\n"
+            "}\n",
+            c->logical_peak,
+            c->ancillary_peak,
+            c->history_peak,
+            c->physical,
+            mcx_clean_ancillas_needed,
+            logical_total,
+            c->h,
+            c->x,
+            c->cx,
+            c->ccx,
+            c->mcx,
+            c->phase,
+            c->global_phase,
+            c->measure,
+            c->reset,
+            open_controls,
+            max_mcx,
+            c->depth,
+            dec_toffoli,
+            dec_cnot,
+            dec_t,
+            dec_h,
+            dec_x,
+            dec_s,
+            dec_rz,
+            dec_measure,
+            dec_reset,
+            total_clifford_t_and_rotations,
+            synthesis_ms,
+            c->json_parses,
+            c->synthesis_runs,
+            c->plan_hits);
+    int ok = !ferror(f);
+    if (!uselocale(previous))
+        ok = 0;
+    freelocale(numeric);
+    return ok;
+}
+
 int qc_qasm(const qc_context *c, FILE *f) {
     if (c->structural)
         return 0;
