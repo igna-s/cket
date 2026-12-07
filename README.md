@@ -36,24 +36,35 @@ automatic ancilla uncomputation, and links a self-contained C runtime supporting
   [`docs/audit-evidence/full-ci-everyday-profile-v1/`](docs/audit-evidence/full-ci-everyday-profile-v1/README.es.md)
   (`408` native checks, `1509` checks across `37` examples, normal and ASan/UBSan builds, plus
   independent QuEST 3.7.0 QASM comparison).
-- **Current Wave 1A + Wave 1B + Wave 2 + Wave 3 Branch (locally verified normal + ASan/UBSan):**
-  expands `QC_MAX_PHYSICAL` from `128` to `1024` wires via multi-word `qc_mask`, raises
-  `QC_HEAP_MAX_ELEMENTS` to `1024`, widens the integer divider scratch to `128` bits, integrates
-  end-to-end IEEE-754 `float`/`double` and reversible `<math.h>` + float `++`/`--` (`68469` checks
-  in `validate_float`), completes the everyday C profile `A1`–`A12` with `7` new integrated examples
-  (`3667` checks across `76` examples in `test_examples`, `408` native checks in `cket_tests`, `89`
-  sparse 1024-wire checks in `validate_sparse`), and passes
+- **Current `v1.0.0-rc.3` Baseline (`13/13` CI jobs green on `main`, locally verified normal +
+  ASan/UBSan):** expands `QC_MAX_PHYSICAL` from `128` to `1024` wires via multi-word `qc_mask`,
+  raises `QC_HEAP_MAX_ELEMENTS` to `1024`, widens the integer divider scratch to `128` bits,
+  integrates end-to-end IEEE-754 `float`/`double` and reversible `<math.h>` + float `++`/`--`
+  (`68469` checks in `validate_float`), adds hardware-decomposed Clifford+T/V-chain reporting
+  (`cket_backend --metrics`), hardens Wave 2 stdlib adapters (`qsort`, `bsearch`, `strtok`,
+  `snprintf`/`sscanf`) and left-to-right call-argument sequencing, completes the everyday C profile
+  `A1`–`A12` with `7` integrated examples (`3667` checks across `76` examples in `test_examples`,
+  `415` native checks in `cket_tests`, `89` sparse 1024-wire checks in `validate_sparse`, `320`
+  everyday-profile checks and `40` negative rejections), and passes
   [`scripts/validate-everyday-profile.py`](scripts/validate-everyday-profile.py) (`O0`/`O2` normal
   and `O1` ASan/UBSan), [`scripts/test.sh`](scripts/test.sh),
   [`scripts/sanitize.sh`](scripts/sanitize.sh),
   [`scripts/test-c11-classical.sh`](scripts/test-c11-classical.sh), and
   [`scripts/inventory_c11.py`](scripts/inventory_c11.py).
 
-**Full Technical Manuscripts & Notes:**
+**Full Technical Manuscripts, Formal Spec & Citation Metadata:**
 
-- **English Paper:** [c_ket_paper_en.md](docs/paper/c_ket_paper_en.md) ·
+- **v1.0 Evaluation Paper (EN):** [cket_v1_paper.md](docs/paper/cket_v1_paper.md) ·
+  [LaTeX](docs/paper/cket_v1_paper.tex) · [PDF](output/pdf/cket_v1_paper.pdf) ·
+  [117-Benchmark Evidence](docs/paper/evidence/v1_benchmarks.json)
+- **Formal Calculus Spec:** [docs/formal-core.md](docs/formal-core.md) (`Core-CKet` ownership,
+  uncomputation & theorems)
+- **JOSS Paper Draft & Citation:** [docs/paper/joss/paper.md](docs/paper/joss/paper.md) ·
+  [CITATION.cff](CITATION.cff)
+- **Historical v0.4.0 English Paper:** [c_ket_paper_en.md](docs/paper/c_ket_paper_en.md) ·
   [PDF](output/pdf/c_ket_paper_en.pdf)
-- **Spanish Paper:** [c_ket_paper.md](docs/paper/c_ket_paper.md) · [PDF](output/pdf/c_ket_paper.pdf)
+- **Historical v0.4.0 Spanish Paper:** [c_ket_paper.md](docs/paper/c_ket_paper.md) ·
+  [PDF](output/pdf/c_ket_paper.pdf)
 - **Runtime Memory Technical Note (2 pages, ES):**
   [PDF](output/pdf/cket_memoria_runtime_nota_tecnica.pdf) ·
   [Audit Notes Index](docs/paper/README.md)
@@ -624,27 +635,29 @@ ______________________________________________________________________
 
 ## 📚 Documentation, Papers & Audit Evidence
 
-| Category                  | Document                                                                                                                            | Topic                                                                   |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| Papers & Technical Notes  | [`docs/paper/c_ket_paper_en.md`](docs/paper/c_ket_paper_en.md) ([PDF](output/pdf/c_ket_paper_en.pdf))                               | Full English manuscript on CKet design, semantics, and verification     |
-| Papers & Technical Notes  | [`docs/paper/c_ket_paper.md`](docs/paper/c_ket_paper.md) ([PDF](output/pdf/c_ket_paper.pdf))                                        | Full Spanish manuscript                                                 |
-| Papers & Technical Notes  | [`output/pdf/cket_memoria_runtime_nota_tecnica.pdf`](output/pdf/cket_memoria_runtime_nota_tecnica.pdf)                              | Two-page technical note on runtime quantum memory                       |
-| Papers & Technical Notes  | [`docs/paper/current-evidence-map-2026-10-26.es.md`](docs/paper/current-evidence-map-2026-10-26.es.md)                              | Mapping between historical manuscript claims and post-RC3 updates       |
-| Language & Architecture   | [`docs/language.md`](docs/language.md)                                                                                              | Core language syntax, types, promotions, and semantic boundaries        |
-| Language & Architecture   | [`docs/ir-verification.md`](docs/ir-verification.md)                                                                                | `cket.qir` format rules and verification checks                         |
-| Language & Architecture   | [`docs/circuit-abi.md`](docs/circuit-abi.md)                                                                                        | Modular `circuit()` / `inverse_circuit()` QIR ABI contract              |
-| Language & Architecture   | [`docs/perfil-c-cotidiano.es.md`](docs/perfil-c-cotidiano.es.md)                                                                    | Everyday C profile (`A1`–`A12`) requirements and status (Spanish)       |
-| Language & Architecture   | [`docs/estado-general-del-proyecto.es.md`](docs/estado-general-del-proyecto.es.md)                                                  | Comprehensive subsystem status summary (Spanish)                        |
-| Language & Architecture   | [`docs/simulacion-dispersa.es.md`](docs/simulacion-dispersa.es.md)                                                                  | 1024-wire sparse simulation engine guide (Spanish)                      |
-| Language & Architecture   | [`docs/no-clonacion.es.md`](docs/no-clonacion.es.md)                                                                                | Ownership, move/borrow rules, and retained-history overwrites (Spanish) |
-| Roadmap & Coverage        | [`docs/c-coverage.md`](docs/c-coverage.md) · [`docs/c11-roadmap.md`](docs/c11-roadmap.md)                                           | C11 library coverage matrix and implementation roadmap                  |
-| Roadmap & Coverage        | [`docs/v1-plan.md`](docs/v1-plan.md) · [`docs/c11-library.json`](docs/c11-library.json)                                             | Version 1.0 milestone plan and 1,224-entry C11 interface inventory      |
-| Audit Evidence & Releases | [`docs/audit-evidence/README.md`](docs/audit-evidence/README.md)                                                                    | Guide to reproducible audit capsules and evidence sources               |
-| Audit Evidence & Releases | [`docs/audit-evidence/full-ci-everyday-profile-v1/`](docs/audit-evidence/full-ci-everyday-profile-v1/README.es.md)                  | Archived GitHub Actions run `42507019584` (`5c5a965`) evidence bundle   |
-| Audit Evidence & Releases | [`docs/repository-audit.md`](docs/repository-audit.md) · [`docs/audit-validation.md`](docs/audit-validation.md)                     | Reproduced findings, fixes, and validation harness guarantees           |
-| Audit Evidence & Releases | [`docs/releases/v1.0.0-rc.3.es.md`](docs/releases/v1.0.0-rc.3.es.md) · [`v0.4.0`](docs/releases/v0.4.0.md)                          | Experimental release candidate and historical notes                     |
-| Demos & Community         | [`output/demo/README.es.md`](output/demo/README.es.md) · [`output/sdk/loop-jumps/README.es.md`](output/sdk/loop-jumps/README.es.md) | Executable demo & historical Windows/WSL SDK snapshots                  |
-| Demos & Community         | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)                                                                 | Contribution workflow, CI commands, and vulnerability reporting         |
+| Category                  | Document                                                                                                                                  | Topic                                                                   |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Papers & Technical Notes  | [`docs/paper/cket_v1_paper.md`](docs/paper/cket_v1_paper.md) ([LaTeX](docs/paper/cket_v1_paper.tex), [PDF](output/pdf/cket_v1_paper.pdf)) | v1.0 evaluation paper: Qiskit/Qrisp benchmarks, `--metrics` & IEEE-754  |
+| Papers & Technical Notes  | [`docs/formal-core.md`](docs/formal-core.md) · [`docs/paper/joss/paper.md`](docs/paper/joss/paper.md) · [`CITATION.cff`](CITATION.cff)    | `Core-CKet` formal specification, JOSS draft & citation metadata        |
+| Papers & Technical Notes  | [`docs/paper/c_ket_paper_en.md`](docs/paper/c_ket_paper_en.md) ([PDF](output/pdf/c_ket_paper_en.pdf))                                     | Historical v0.4.0 English manuscript on CKet design & verification      |
+| Papers & Technical Notes  | [`docs/paper/c_ket_paper.md`](docs/paper/c_ket_paper.md) ([PDF](output/pdf/c_ket_paper.pdf))                                              | Full Spanish manuscript                                                 |
+| Papers & Technical Notes  | [`output/pdf/cket_memoria_runtime_nota_tecnica.pdf`](output/pdf/cket_memoria_runtime_nota_tecnica.pdf)                                    | Two-page technical note on runtime quantum memory                       |
+| Papers & Technical Notes  | [`docs/paper/current-evidence-map-2026-10-26.es.md`](docs/paper/current-evidence-map-2026-10-26.es.md)                                    | Mapping between historical manuscript claims and post-RC3 updates       |
+| Language & Architecture   | [`docs/language.md`](docs/language.md)                                                                                                    | Core language syntax, types, promotions, and semantic boundaries        |
+| Language & Architecture   | [`docs/ir-verification.md`](docs/ir-verification.md)                                                                                      | `cket.qir` format rules and verification checks                         |
+| Language & Architecture   | [`docs/circuit-abi.md`](docs/circuit-abi.md)                                                                                              | Modular `circuit()` / `inverse_circuit()` QIR ABI contract              |
+| Language & Architecture   | [`docs/perfil-c-cotidiano.es.md`](docs/perfil-c-cotidiano.es.md)                                                                          | Everyday C profile (`A1`–`A12`) requirements and status (Spanish)       |
+| Language & Architecture   | [`docs/estado-general-del-proyecto.es.md`](docs/estado-general-del-proyecto.es.md)                                                        | Comprehensive subsystem status summary (Spanish)                        |
+| Language & Architecture   | [`docs/simulacion-dispersa.es.md`](docs/simulacion-dispersa.es.md)                                                                        | 1024-wire sparse simulation engine guide (Spanish)                      |
+| Language & Architecture   | [`docs/no-clonacion.es.md`](docs/no-clonacion.es.md)                                                                                      | Ownership, move/borrow rules, and retained-history overwrites (Spanish) |
+| Roadmap & Coverage        | [`docs/c-coverage.md`](docs/c-coverage.md) · [`docs/c11-roadmap.md`](docs/c11-roadmap.md)                                                 | C11 library coverage matrix and implementation roadmap                  |
+| Roadmap & Coverage        | [`docs/v1-plan.md`](docs/v1-plan.md) · [`docs/c11-library.json`](docs/c11-library.json)                                                   | Version 1.0 milestone plan and 1,224-entry C11 interface inventory      |
+| Audit Evidence & Releases | [`docs/audit-evidence/README.md`](docs/audit-evidence/README.md)                                                                          | Guide to reproducible audit capsules and evidence sources               |
+| Audit Evidence & Releases | [`docs/audit-evidence/full-ci-everyday-profile-v1/`](docs/audit-evidence/full-ci-everyday-profile-v1/README.es.md)                        | Archived GitHub Actions run `42507019584` (`5c5a965`) evidence bundle   |
+| Audit Evidence & Releases | [`docs/repository-audit.md`](docs/repository-audit.md) · [`docs/audit-validation.md`](docs/audit-validation.md)                           | Reproduced findings, fixes, and validation harness guarantees           |
+| Audit Evidence & Releases | [`docs/releases/v1.0.0-rc.3.es.md`](docs/releases/v1.0.0-rc.3.es.md) · [`v0.4.0`](docs/releases/v0.4.0.md)                                | Experimental release candidate and historical notes                     |
+| Demos & Community         | [`output/demo/README.es.md`](output/demo/README.es.md) · [`output/sdk/loop-jumps/README.es.md`](output/sdk/loop-jumps/README.es.md)       | Executable demo & historical Windows/WSL SDK snapshots                  |
+| Demos & Community         | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)                                                                       | Contribution workflow, CI commands, and vulnerability reporting         |
 
 ______________________________________________________________________
 

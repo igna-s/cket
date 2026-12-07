@@ -1,0 +1,128 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.0cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{listings}
+
+\newtheorem{theorem}{Theorem}
+
+\title{\textbf{$|c\rangle$ (\texttt{CKet}): Compiling High-Level Hybrid Quantum-Classical C11 via GCC~11 Plugin Synthesis and Ownership Typing}}
+\author{Ignacio Schwindt (\texttt{igna-s})\\
+\small Independent Quantum Systems Research · \url{https://github.com/igna-s/cket}}
+\date{November 2026 (v1.0.0-rc.3 Evaluation)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+High-level quantum programming toolchains predominantly embed domain-specific circuit builders inside Python (\texttt{Qiskit}, \texttt{Qrisp}, \texttt{ProjectQ}) or adopt standalone functional languages (\texttt{Silq}, \texttt{Quipper}, \texttt{Q\#}). As a consequence, systems programmers cannot write quantum dataflow directly inside standard ISO C11 while preserving native integer promotions, \texttt{struct}/bitfield layouts, IEEE-754 floating-point arithmetic, pointer borrows, and C standard library utilities under ownership checks and clean uncomputation. We present \textbf{$|c\rangle$ (\texttt{CKet})}, an open-source GCC~11 compiler plugin, typed IR verifier (\texttt{cket.qir}), reversible synthesis engine, and hybrid runtime integrating a statically checked \texttt{quant} qualifier into ISO C11. In addition to the \texttt{Core-CKet} ownership and uncomputation calculus, \texttt{CKet} v1.0 introduces hardware-decomposed Clifford+T accounting (\texttt{cket\_backend --metrics}), IEEE-754 \texttt{float}/\texttt{double} + \texttt{<math.h>} synthesis, a 1024-wire sparse statevector engine, and hardened Wave~2 C library adapters. Across 117 reproducible benchmarks over the primitive basis $\{\mathrm{cx},\mathrm{h},\mathrm{x},\mathrm{s},\mathrm{sdg},\mathrm{t},\mathrm{tdg},\mathrm{rz}\}$, \texttt{CKet} synthesizes arithmetic and oracle kernels in $21.9\text{--}52.1\,\mathrm{ms}$ (up to $26.7\times$ faster than Qrisp~0.7.17 and $15.0\times$ faster than Qiskit~2.6.2), emits $3.2\times$ fewer CNOT gates than Qiskit on 8-bit QPE ($184$ vs.\ $590$), scales table-free to 64-bit integer division ($450$ qubits) and $968$-qubit sparse simulation ($23.15\,\mathrm{ms}$), and passes $415$ native unit tests, $68{,}469$ IEEE-754 checks, ASan/UBSan builds, and independent QuEST~3.7.0 validation with zero failures.
+\end{abstract}
+
+\section{Introduction}
+Software stacks for gate-based quantum algorithms largely follow two designs~\cite{JavadiAbhari2024Qiskit,Seidel2024Qrisp}: Python host frameworks construct runtime directed acyclic graphs, whereas standalone quantum languages~\cite{Bichsel2020Silq,Green2013Quipper,Svore2018QSharp} define bespoke type checkers outside classical systems ecosystems. Neither model lets C11~\cite{ISO9899C11} programmers rely on genuine compiler semantics for C promotions, bitfields, dynamic heap layouts, or IEEE-754 arithmetic~\cite{IEEE754_2019} without sacrificing no-cloning safety or ancilla cleanup~\cite{Bennett1973Reversibility}.
+
+\texttt{CKet} embeds directly inside GCC~11 via \texttt{src/cket\_plugin.cpp}, lowering post-frontend GIMPLE trees into \texttt{cket.qir}, checking single ownership and borrow disjointness in \texttt{src/engine/verify.c}, synthesizing reversible circuits, and linking standalone native binaries (\texttt{src/cket\_runtime.c}) or exporting OpenQASM~3~\cite{Cross2022OpenQASM3}. Beyond earlier `v0.4.0` documentation, `v1.0.0-rc.3` contributes: (i) the formal \texttt{Core-CKet} ownership/uncomputation calculus (\texttt{docs/formal-core.md}); (ii) left-to-right call sequencing and hardened Wave~2 libc adapters; (iii) exact Barenco V-chain Clifford+T decomposition (\texttt{cket\_backend --metrics})~\cite{Barenco1995Gates,Amy2013CliffordT}; and (iv) a 117-benchmark comparative study against Qiskit~2.6.2 and Qrisp~0.7.17.
+
+\section{Architecture and Formal Core (\texttt{Core-CKet})}
+Figure~\ref{fig:arch} illustrates the five compilation stages bridging GCC~11 GIMPLE extraction to native dense ($\le 24$ qubits) and sparse ($\le 1024$ physical wires) statevector execution alongside OpenQASM~3 and \texttt{cket.metrics.v1} export.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/v1/fig1_architecture.png}
+\caption{CKet v1.0 compilation, \texttt{Core-CKet} ownership verification, reversible synthesis, Clifford+T accounting, and runtime pipeline.}
+\label{fig:arch}
+\end{figure}
+
+In \texttt{Core-CKet}, live quantum bindings occupy linear states $\omega \in \{\mathsf{Owned}, \mathsf{BorrowedConst}, \mathsf{BorrowedMut}, \mathsf{Moved}, \mathsf{Observed}\}$ augmented with reversible inverse dependencies. Moving ownership (`quant T y = x`) transfers wire indices without cloning. Coherent branches `if (e_q)` forbid classical I/O, host mutation, measurements, and self-aliasing targets.
+
+\begin{theorem}[No-Cloning and Alias-Free Controlled Unitarity]
+Every well-typed \texttt{Core-CKet} derivation $\Gamma; \Delta \vdash s \dashv \Delta'$ avoids duplicating unknown states into two independent live owners and guarantees wire disjointness ($c \notin \mathrm{target}(g)$) across all controlled gates.
+\end{theorem}
+
+\begin{theorem}[Clean Ancilla Uncomputation]
+All derived \texttt{auto\_clean\_zeros} intermediates and structured arithmetic scratch wires return to $|0\rangle$ before release via dependency-protected reverse uncomputation $U_t^\dagger$, leaving zero residual garbage entanglement at function exit.
+\end{theorem}
+
+Formal guarantees apply to \texttt{Core-CKet} and \texttt{verify.c}; optimization invariance across GCC \texttt{-O0}..\texttt{-Os} relies empirically on a provisional \texttt{volatile} marker validated across 5 optimization levels, 40 negative rejections, ASan/UBSan runs, and QuEST~3.7.0 QASM equivalence~\cite{Jones2019QuEST}.
+
+\section{Hardened Call Sequencing and Wave 2 Stdlib Adapters}
+Five real-world Wave~2 edge bugs were fixed and regression-tested: (1) right-to-left x86\_64 argument evaluation breaking multiple inline \texttt{measure()} calls is fixed by left-to-right \texttt{\_\_cket\_carg\_*} hoisting; (2) \texttt{qsort} rejects non-monotonic comparators (`cmp\_mod3`); (3) \texttt{bsearch} tracks static misses (`NULL`) and superposed presence (`quantum\_bsearch\_found`); (4) \texttt{strtok} skips leading delimiters, returns `NULL` on exhaustion, and rejects superposed delimiter/NUL bytes; and (5) multi-digit \texttt{\%u} and signed \texttt{\%d} \texttt{snprintf}/\texttt{sscanf} use step-adaptive SSA accumulators ($8\to 16\to 32$ bits) with zero table fallbacks, slashing peak \texttt{MCX} demand by $88.9\%$ ($36{,}940 \to 4{,}060$) and circuit depth from $32{,}066$ to $4{,}259$.
+
+\section{Empirical Evaluation and Cross-Framework Benchmarks}
+Benchmarks executed under Ubuntu~22.04 (WSL2, Intel Core i7-8750H, GCC~11.4.0, Python~3.10.12, Qiskit~2.6.2, Qrisp~0.7.17) transpiling Qiskit/Qrisp circuits to $\{\mathrm{cx},\mathrm{h},\mathrm{x},\mathrm{s},\mathrm{sdg},\mathrm{t},\mathrm{tdg},\mathrm{rz}\}$ (\texttt{opt=0}) and evaluating CKet with \texttt{cket\_backend --metrics --no-tables} (Barenco V-chain Clifford+T~\cite{Barenco1995Gates}). All 117 runs succeeded (\texttt{v1\_benchmarks.json}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/v1/fig2_integer_scaling.png}
+\caption{Table-free decomposed CNOT growth (left) and physical qubit ceiling (right) across 4--64 bits.}
+\label{fig:scaling}
+\end{figure}
+
+Figure~\ref{fig:scaling} shows table-free synthesis up to 64 bits: \texttt{lt} takes $194$ qubits and $29.0\,\mathrm{ms}$ ($49{,}667$ CNOTs), \texttt{add}/\texttt{sub} take $256$ qubits and $62.3\,\mathrm{ms}$ ($1{,}024{,}448$ CNOTs), \texttt{mul} takes $256$ qubits and $665.9\,\mathrm{ms}$ ($17.85\mathrm{M}$ CNOTs), and \texttt{div} ($128$-bit scratch) runs in $450$ qubits and $4.34\,\mathrm{s}$ ($75.40\mathrm{M}$ CNOTs).
+
+\begin{table}[t]
+\centering
+\caption{Cross-framework decomposed resource counts and synthesis times (median ms) on common basis $\{\mathrm{cx},\mathrm{h},\mathrm{x},\mathrm{s},\mathrm{sdg},\mathrm{t},\mathrm{tdg},\mathrm{rz}\}$.}
+\label{tab:cross}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Benchmark & CKet (Q / CNOT / T, ms) & Qiskit 2.6.2 (Q / CNOT / Rz or T, ms) & Qrisp 0.7.17 (Q / CNOT / Rz or T, ms) \\
+\midrule
+\texttt{bell} & 3 / 3 / 0T (25.7) & 2 / 1 / 0 (2.3) & 2 / 1 / 0 (5.6) \\
+\texttt{add\_4} & 28 / 188 / 196T (24.0) & 9 / 64 / 56T (5.1) & 8 / 44 / 48Rz (23.9) \\
+\texttt{add\_8} & 16 / 848 / 980T (21.9) & 17 / 128 / 112T (6.6) & 16 / 184 / 164Rz (66.8) \\
+\texttt{add\_12} & 60 / 6,132 / 7,084T (23.2) & 25 / 192 / 168T (7.9) & 24 / 420 / 344Rz (124.8) \\
+\texttt{add\_16} & 32 / 7,456 / 8,680T (27.1) & 33 / 256 / 224T (9.5) & 32 / 752 / 588Rz (206.4) \\
+\texttt{mul\_4} & 32 / 5,288 / 6,160T (22.9) & 16 / 880 / 1,064Rz (64.6) & 17 / 359 / 306Rz (113.5) \\
+\texttt{mul\_8} & 48 / 70,288 / 81,984T (32.8) & 32 / 6,624 / 7,888Rz (493.0) & 33 / 1,903 / 1,678Rz (876.8) \\
+\texttt{phase\_oracle\_sq9} & 19 / 10,030 / 11,676T (22.5) & 16 / 1,938 / 2,311Rz (126.6) & 13 / 484 / 220T+277Rz (196.3) \\
+\texttt{grover\_16} & 18 / 30,156 / 35,112T (24.7) & 16 / 5,856 / 6,978Rz (359.7) & 13 / 1,494 / 660T+876Rz (651.0) \\
+\texttt{qpe\_8} & 11 / \textbf{184} / 192Rz (52.1) & 9 / 590 / 849Rz (124.7) & 9 / 84 / 66Rz (75.8) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/v1/fig3_cross_framework_gates.png}
+\caption{Primitive CNOT count (left) and qubit requirements (right) across CKet, Qiskit 2.6.2, and Qrisp 0.7.17.}
+\label{fig:cross_gates}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/v1/fig4_cross_framework_ergonomics.png}
+\caption{Synthesis latency including isolated CKet backend times (left) and standalone kernel SLOC (right).}
+\label{fig:cross_erg}
+\end{figure}
+
+Table~\ref{tab:cross} and Figures~\ref{fig:cross_gates}--\ref{fig:cross_erg} quantify clear tradeoffs: CKet synthesizes complex kernels up to $26.7\times$ faster than Qrisp and $15.0\times$ faster than Qiskit (\texttt{mul\_8}: $32.8\,\mathrm{ms}$ vs.\ $876.8\,\mathrm{ms}$ / $493.0\,\mathrm{ms}$) and cuts 8-bit QPE CNOTs by $3.2\times$ vs.\ Qiskit ($184$ vs.\ $590$). Conversely, dedicated Cuccaro~\cite{Cuccaro2004Adder} and QFT multipliers in Qiskit/Qrisp use far fewer CNOTs than CKet's general clean-ancilla V-chain Clifford+T arithmetic when \texttt{--no-tables} disables exact oracle tables (whereas default table synthesis on \texttt{find.c} uses $258$ CNOT / $294$ T on $9$ qubits). Note also that QFT arithmetic shifts gate cost into arbitrary \texttt{Rz} angles requiring Clifford+T synthesis for fault tolerance~\cite{Amy2013CliffordT}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/v1/fig5_ieee754_and_sparse.png}
+\caption{IEEE-754 \texttt{float}/\texttt{double} + \texttt{<math.h>} synthesis (left) and sparse simulator scaling up to $968$ qubits (right).}
+\label{fig:ieee}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/v1/fig6_opt_levels_and_verification.png}
+\caption{Optimization invariance across \texttt{-O0}..\texttt{-Os} (left) and verification coverage across test harnesses (right).}
+\label{fig:verify}
+\end{figure}
+
+Neither Qiskit nor Qrisp natively compiles hardware-accurate IEEE-754 \texttt{binary32}/\texttt{binary64} \texttt{<math.h>} operations. CKet executes standalone \texttt{float}/\texttt{double} kernels ($313\text{--}688$ qubits, $41.3\text{--}274.0\,\mathrm{ms}$) up to \texttt{everyday\_math\_geometry.c} ($934$ qubits, $5.51\,\mathrm{s}$ sparse simulation), scales sparse 64-bit arrays to $968$ qubits in $23.15\,\mathrm{ms}$ (Figure~\ref{fig:ieee}), preserves identical qubit counts across GCC \texttt{-O0}..\texttt{-Os} (Figure~\ref{fig:verify}), and passes $415$ native tests, $3{,}667$ example checks, $68{,}469$ float checks, $320$ profile checks, $40$ negative rejections, ASan/UBSan builds, and QuEST~3.7.0 QASM equivalence (`13/13` CI jobs).
+
+\section{Conclusions and Limitations}
+CKet demonstrates that practical quantum typing, uncomputation, and IEEE-754 + C library lowering fit cleanly inside GCC~11 without sacrificing native systems tooling. Current limits—the `1024`-qubit IR ceiling, out-of-scope physical QPU routing and transcendental `<math.h>` (`sin`/`cos`/`exp`/`log`), and V-chain arithmetic gate overhead relative to QFT/Cuccaro generators~\cite{McCaskey2020XACC,Nguyen2021QCOR}—motivate dedicated backend adder/multiplier passes in future work.
+
+\bibliographystyle{plain}
+\bibliography{cket_v1_references}
+\end{document}

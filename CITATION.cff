@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+title: "|c> (CKet): A Native GCC 11 C11 Compiler for Typed Hybrid Quantum-Classical Computation"
+message: "If you use this software or the v1.0 technical report, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Schwindt
+    given-names: Ignacio
+    alias: igna-s
+    email: ignacio.schwindt.dev@gmail.com
+repository-code: "https://github.com/igna-s/cket"
+url: "https://github.com/igna-s/cket"
+license: MIT
+version: "1.0.0-rc.3"
+date-released: "2026-11-23"
+keywords:
+  - quantum programming languages
+  - C11 compiler
+  - GCC plugin
+  - reversible synthesis
+  - ownership types
+  - IEEE-754 quantum arithmetic
+  - OpenQASM 3
+preferred-citation:
+  type: article
+  title: "|c> (CKet): Typed Hybrid Quantum-Classical Programming in C11 via Native Compiler Synthesis"
+  authors:
+    - family-names: Schwindt
+      given-names: Ignacio
+  year: 2026
+  url: "https://github.com/igna-s/cket"

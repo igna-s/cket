@@ -22,6 +22,8 @@ C_EXTENSIONS = {".c", ".cpp", ".h", ".inc"}
 PUBLICATION_SOURCES = {
     "docs/paper/c_ket_paper.md",
     "docs/paper/c_ket_paper_en.md",
+    "docs/paper/cket_v1_paper.md",
+    "docs/paper/joss/paper.md",
 }
 FENCE = re.compile(r"(^```([^\n]*)\n)(.*?)(^```\s*$)", re.M | re.S)
 C_TOKEN = re.compile(
